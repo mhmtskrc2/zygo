@@ -97,7 +97,8 @@ a separate machine.
 in user space, called the *Sentry*, so the program's syscalls reach the Sentry
 instead of the host kernel. On a host without KVM, that is a smaller and
 easier-to-defend target than `ns`. `make gvisor-linux` checks that the same
-spec behaves the same way on both. It is not a T3 answer either: it holds no
+spec behaves the same way on both. The Sentry also enforces the function's
+`seccomp` profile on the program's syscalls. It is not a T3 answer either: it holds no
 warm functions and has no networking. A rootless `runsc` cannot write cgroups,
 so its resource limits are advisory, and a tenant there can still use up the
 host's memory.

@@ -162,6 +162,18 @@ else
     why "$ns_err/procs"
 fi
 
+# The profile is the Sentry's to enforce, and older releases of runsc read it
+# and did nothing. 2 is a filter; the fork beside it is `clone` on arm64,
+# which the filter has to let through.
+out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'grep "^Seccomp:" /proc/self/status; true' 2>"$ns_err/seccomp" | tr -d ' \t')
+[ "$out" = "Seccomp:2" ] \
+    && ok "the seccomp profile is in force, and a shell can still fork" \
+    || { bad "seccomp: '$out'"; why "$ns_err/seccomp"; }
+out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'unshare -U true 2>/dev/null && echo MADE || echo refused' 2>"$ns_err/unshare")
+[ "$out" = "refused" ] \
+    && ok "the sandbox cannot make a user namespace" \
+    || { bad "unshare: '$out'"; why "$ns_err/unshare"; }
+
 # Writing to the root must fail: `root.readonly` is the plan's guarantee.
 out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'echo x > /rootwrite 2>/dev/null && echo WROTE || echo refused' 2>/dev/null)
 [ "$out" = "refused" ] \

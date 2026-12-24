@@ -347,6 +347,9 @@ pub fn run_args(bundle: &Path, id: &str) -> Vec<String> {
         // rather than running unlimited, which is at least honest — but the
         // supervisor is the one that owns limits on this backend today.
         "--ignore-cgroups".to_string(),
+        // The bundle's seccomp section, enforced. Releases before December
+        // 2026 ignore it unless told; later ones do this by default.
+        "--oci-seccomp".to_string(),
         "run".to_string(),
         "--bundle".to_string(),
         bundle.to_string_lossy().into_owned(),
@@ -601,6 +604,7 @@ mod tests {
         let args = run_args(Path::new("/tmp/bundle"), "zygo-resize-1");
         assert!(args.contains(&"--rootless".to_string()), "{args:?}");
         assert!(args.contains(&"--network=none".to_string()), "{args:?}");
+        assert!(args.contains(&"--oci-seccomp".to_string()), "{args:?}");
         assert!(!args.iter().any(|a| a.contains("host")), "{args:?}");
 
         // `run --bundle <dir> <id>`, in that order: runsc takes the id last.

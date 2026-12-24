@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::backend::CLONE_NEW_MASK;
 use crate::error::{IoContext, Result};
 use crate::sandbox::mount::{MountOp, flags};
 use crate::sandbox::{SandboxConfig, limits::RlimitKind};
@@ -385,15 +386,43 @@ fn resources(sandbox: &SandboxConfig) -> Value {
 /// allowed. `runsc` implements the syscall surface itself, so this is defence
 /// in depth rather than the only boundary — but a profile that silently meant
 /// nothing on one backend would make the `seccomp` field a lie there.
+///
+/// `clone` and `clone3` are in no allowlist, because the native filter gives
+/// them rules of their own, and they need the same here: without them nothing
+/// on aarch64 can fork, which has no `fork` syscall, and no threaded glibc
+/// program runs anywhere.
 fn seccomp(allow: &[&str]) -> Value {
+    let mut syscalls = vec![
+        json!({
+            "names": allow,
+            "action": "SCMP_ACT_ALLOW",
+        }),
+        // A process or a thread, but no namespace: `flags & mask == 0`.
+        json!({
+            "names": ["clone"],
+            "action": "SCMP_ACT_ALLOW",
+            "args": [{
+                "index": 0,
+                "value": CLONE_NEW_MASK,
+                "valueTwo": 0,
+                "op": "SCMP_CMP_MASKED_EQ",
+            }],
+        }),
+    ];
+    if !allow.contains(&"clone3") {
+        // Its flags are in memory, where no filter can look. ENOSYS is the
+        // one answer glibc falls back to `clone` from.
+        syscalls.push(json!({
+            "names": ["clone3"],
+            "action": "SCMP_ACT_ERRNO",
+            "errnoRet": 38,
+        }));
+    }
     json!({
         "defaultAction": "SCMP_ACT_ERRNO",
         "defaultErrnoRet": 1, // EPERM, as the native filter answers.
         "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
-        "syscalls": [{
-            "names": allow,
-            "action": "SCMP_ACT_ALLOW",
-        }],
+        "syscalls": syscalls,
     })
 }
 
@@ -855,6 +884,39 @@ mod tests {
         );
         assert_eq!(s["syscalls"][0]["action"], "SCMP_ACT_ALLOW");
         assert_eq!(s["syscalls"][0]["names"][2], "execve");
+    }
+
+    #[test]
+    fn a_fork_is_allowed_a_namespace_is_not_and_clone3_falls_back() {
+        let rule = |allow: &[&str], name: &str| {
+            let doc = config(&sandbox(), &options(allow));
+            let rules = doc["linux"]["seccomp"]["syscalls"]
+                .as_array()
+                .unwrap()
+                .clone();
+            rules
+                .into_iter()
+                .filter(|r| r["names"].as_array().unwrap().iter().any(|n| n == name))
+                .collect::<Vec<_>>()
+        };
+
+        let clone = rule(&["read"], "clone");
+        assert_eq!(clone.len(), 1);
+        assert_eq!(clone[0]["action"], "SCMP_ACT_ALLOW");
+        let arg = &clone[0]["args"][0];
+        assert_eq!(arg["op"], "SCMP_CMP_MASKED_EQ");
+        assert_eq!(arg["valueTwo"], 0);
+        let mask = arg["value"].as_u64().unwrap();
+        assert_ne!(mask & 0x1000_0000, 0, "CLONE_NEWUSER is refused");
+        assert_eq!(mask & 17, 0, "a plain fork, SIGCHLD, is not");
+
+        let clone3 = rule(&["read"], "clone3");
+        assert_eq!(clone3.len(), 1);
+        assert_eq!(clone3[0]["errnoRet"], 38, "ENOSYS, or glibc gives up");
+        // `permissive` lists it, and then it is simply allowed.
+        let listed = rule(&["read", "clone3"], "clone3");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["action"], "SCMP_ACT_ALLOW");
     }
 
     #[test]

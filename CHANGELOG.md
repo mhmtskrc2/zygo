@@ -29,6 +29,9 @@ that `min_warm = 0` now means none.
 - The output of a build is kept only from its end, 1 MiB of it. All of it used
   to be held in the supervisor's memory, so a package that printed without
   pause could exhaust it.
+- The `gvisor` backend enforces the `seccomp` profile. `runsc` ignored
+  it unless started with `--oci-seccomp`, so until now the field did
+  nothing on that backend.
 - `serde_json`, `url` and `rustix` are past RUSTSEC-2026-0486, -0592, -0649,
   -0650 and -0659, among them two stack overflows on hostile input.
 
@@ -48,6 +51,13 @@ that `min_warm = 0` now means none.
   its last one back after `cold_after`. One pool per tenant would otherwise
   keep an interpreter running for every tenant that ever ran a script.
   `max_warm = 0` is refused.
+
+### Fixed
+
+- Programs in a `gvisor` sandbox can start processes and threads with a
+  current `runsc`. It began to enforce the profile Zygo hands it, which did
+  not mention `clone`: on arm64 every fork failed with "Operation not
+  permitted", and on both architectures glibc could not start a thread.
 
 ## [0.1.10] — 2026-11-10
 

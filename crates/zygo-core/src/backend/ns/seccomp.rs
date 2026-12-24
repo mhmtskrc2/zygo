@@ -16,6 +16,7 @@
 //! set, expressed here rather than as a Docker profile.
 
 use super::syscalls;
+use crate::backend::CLONE_NEW_MASK;
 use crate::spec::SeccompProfile;
 
 /// One classic-BPF instruction, the shape `SECCOMP_SET_MODE_FILTER` expects.
@@ -64,16 +65,6 @@ const RET_ERRNO: u32 = 0x0005_0000;
 /// Killing the whole process rather than the thread: a thread killed mid-syscall
 /// leaves the rest of the sandbox running in an unknown state.
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
-
-/// `CLONE_NEW*` bits. A sandbox that can create namespaces can undo its own
-/// confinement, so `clone` is allowed only with all of these clear.
-const CLONE_NEW_MASK: u32 = 0x0002_0000   // NEWNS
-    | 0x0400_0000   // NEWUTS
-    | 0x0800_0000   // NEWIPC
-    | 0x1000_0000   // NEWUSER
-    | 0x2000_0000   // NEWPID
-    | 0x4000_0000   // NEWNET
-    | 0x0200_0000; // NEWCGROUP
 
 fn stmt(code: u16, k: u32) -> SockFilter {
     SockFilter {

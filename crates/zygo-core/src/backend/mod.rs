@@ -15,6 +15,17 @@ pub mod gvisor;
 pub mod ns;
 pub mod vm;
 
+/// `CLONE_NEW*` bits. A sandbox that can create namespaces can undo its own
+/// confinement, so `clone` is allowed only with all of these clear: by
+/// the `ns` backend's own filter and by the one an OCI runtime is given.
+pub(crate) const CLONE_NEW_MASK: u32 = 0x0002_0000   // NEWNS
+    | 0x0400_0000   // NEWUTS
+    | 0x0800_0000   // NEWIPC
+    | 0x1000_0000   // NEWUSER
+    | 0x2000_0000   // NEWPID
+    | 0x4000_0000   // NEWNET
+    | 0x0200_0000; // NEWCGROUP
+
 /// What the kernel had to say about a sandbox, after it ended.
 ///
 /// Everything here is a *reason*, which the wait status cannot carry: a
