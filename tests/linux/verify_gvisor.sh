@@ -143,10 +143,10 @@ say ""
 say "the sandbox's shape"
 # The mount plan reached runsc: these are the plan's own masked paths and its
 # pid namespace, checked from inside rather than read off the bundle.
-out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'cat /proc/kcore >/dev/null 2>&1 && echo READABLE || echo absent' 2>/dev/null)
+out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'cat /proc/kcore >/dev/null 2>&1 && echo READABLE || echo absent' 2>"$ns_err/kcore")
 [ "$out" = "absent" ] \
     && ok "/proc/kcore is not readable (the plan's masked paths were applied)" \
-    || bad "/proc/kcore: $out"
+    || { bad "/proc/kcore: '$out'"; why "$ns_err/kcore"; }
 
 out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'cat /proc/1/comm' 2>/dev/null)
 case "$out" in
@@ -154,11 +154,12 @@ case "$out" in
     *) bad "pid 1 inside the sandbox is '$out'" ;;
 esac
 
-out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'ls /proc | grep -c "^[0-9]*$"' 2>/dev/null)
+out=$(zygo run --isolation gvisor "$IMAGE" /bin/sh -c 'ls /proc | grep -c "^[0-9]*$"' 2>"$ns_err/procs")
 if [ "${out:-99}" -lt 10 ] 2>/dev/null; then
     ok "the sandbox sees only its own processes ($out in /proc)"
 else
-    bad "the sandbox can see $out processes"
+    bad "the sandbox can see '$out' processes"
+    why "$ns_err/procs"
 fi
 
 # Writing to the root must fail: `root.readonly` is the plan's guarantee.

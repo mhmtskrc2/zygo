@@ -29,6 +29,8 @@ that `min_warm = 0` now means none.
 - The output of a build is kept only from its end, 1 MiB of it. All of it used
   to be held in the supervisor's memory, so a package that printed without
   pause could exhaust it.
+- `serde_json`, `url` and `rustix` are past RUSTSEC-2026-0486, -0592, -0649,
+  -0650 and -0659, among them two stack overflows on hostile input.
 
 ### Added
 
