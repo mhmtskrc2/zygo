@@ -350,6 +350,35 @@ fn current_uid() -> u32 {
     }
 }
 
+/// Held for as long as the caller needs exclusivity; released on drop.
+#[derive(Debug)]
+pub struct Lock {
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+    // Taken and immediately given back: the question was whether it was free.
+    let _ = rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock);
+    Ok(())
+}
+#[cfg(not(unix))]
+fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     // The bug this file's `from_vars`/`as_vars` pair exists to prevent: the
@@ -448,33 +477,4 @@ mod tests {
             .collect();
         assert_eq!(files, ["______etc_passwd.lock"], "every separator replaced");
     }
-}
-
-/// Held for as long as the caller needs exclusivity; released on drop.
-#[derive(Debug)]
-pub struct Lock {
-    _file: std::fs::File,
-}
-
-#[cfg(unix)]
-fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
-    rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
-    rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-    // Taken and immediately given back: the question was whether it was free.
-    let _ = rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock);
-    Ok(())
-}
-#[cfg(not(unix))]
-fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
-    Ok(())
 }
