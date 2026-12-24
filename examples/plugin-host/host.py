@@ -116,8 +116,8 @@ class PluginHost:
 
     # ---- the operator's side -------------------------------------------
 
-    def start(self) -> None:
-        """Declare one runtime per language every plugin may be written in.
+    def start(self, customer: str | None = None) -> None:
+        """Declare one runtime per language for a registered customer.
 
         No `base_dir`: this host has no files on the Zygo machine, and a pool
         that named one would be the first thing to break when the API moved to
@@ -128,9 +128,11 @@ class PluginHost:
         `onboard`, which narrow these per request. Adding a language is this
         dictionary getting one more entry.
         """
+        if customer is None:
+            return  # Pools are created on onboarding, never shared across customers.
         for language, runtime in RUNTIMES.items():
-            self.operator.serve_runtime(
-                runtime_of(language),
+            self.operator.for_tenant(customer).serve_runtime(
+                f"{customer}-{runtime_of(language)}",
                 {
                     **runtime,
                     "min_warm": 1,
@@ -151,18 +153,22 @@ class PluginHost:
         self.operator.set_limits(customer, mem=mem, pids=64, timeout="60s")
         for name, value in secrets.items():
             self.operator.put_secret(customer, name, value)
+        self.start(customer)
         minted = self.operator.mint_token(customer)
         self.tokens[customer] = minted.secret
         return minted.secret
 
     def offboard(self, customer: str) -> dict:
         """Everything of theirs goes: code, tokens, secrets, running work."""
-        return self.operator.delete_tenant(customer)
+        result = self.operator.delete_tenant(customer)
+        self.tokens.pop(customer, None)
+        return result
 
     def stop(self) -> None:
         """Drop every pool. The reverse of `start`."""
-        for language in RUNTIMES:
-            self.operator.stop_runtime(runtime_of(language))
+        for customer in self.tokens:
+            for language in RUNTIMES:
+                self.operator.stop_runtime(f"{customer}-{runtime_of(language)}")
 
     # ---- a customer's side ---------------------------------------------
 
@@ -192,9 +198,9 @@ class PluginHost:
         """Call a plugin, optionally with files in and files out."""
         with self.client(customer) as client:
             if files is None:
-                return client.run_script(plugin.runtime, plugin.digest, event)
+                return client.run_script(f"{customer}-{plugin.runtime}", plugin.digest, event)
             return client.run_script(
-                plugin.runtime,
+                f"{customer}-{plugin.runtime}",
                 plugin.digest,
                 event,
                 workspace={"inline": base64.b64encode(tar_of(files)).decode()},
@@ -204,7 +210,7 @@ class PluginHost:
     def watch(self, customer: str, plugin: "Plugin", event: dict, on_output) -> object:
         """Call a plugin and hand its output on as it is produced."""
         with self.client(customer) as client:
-            for item in client.stream_script(plugin.runtime, plugin.digest, event):
+            for item in client.stream_script(f"{customer}-{plugin.runtime}", plugin.digest, event):
                 if item.is_result:
                     return item.result
                 on_output(item.kind, item.data)
@@ -213,7 +219,7 @@ class PluginHost:
     def run_cancellable(self, customer: str, plugin: "Plugin", event: dict, key: str):
         """Call a plugin under a name this host can stop it by."""
         with self.client(customer) as client:
-            return client.run_script(plugin.runtime, plugin.digest, event, key=key)
+            return client.run_script(f"{customer}-{plugin.runtime}", plugin.digest, event, key=key)
 
     def cancel(self, customer: str, key: str) -> dict:
         with self.client(customer) as client:

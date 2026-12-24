@@ -630,8 +630,16 @@ fn resolve_layer(
     // per-request fork does not already give. A pool's size is the pool's own
     // question, so the keys are refused here rather than quietly ignored.
     let (min_warm, max_warm) = if opts.pool {
-        let min = l.min_warm.unwrap_or(1).max(1);
+        // Zero is a floor like any other: a pool belongs to one tenant, so a
+        // host with many of them needs the unused ones to go cold.
+        let min = l.min_warm.unwrap_or(1);
         let max = l.max_warm.unwrap_or_else(|| min.max(DEFAULT_MAX_WARM));
+        if max == 0 {
+            return Err(SpecError::invalid(
+                format!("runtime.{name}.max_warm"),
+                "must be at least 1",
+            ));
+        }
         if max < min {
             return Err(SpecError::invalid(
                 format!("runtime.{name}.max_warm"),
@@ -1291,6 +1299,21 @@ mod tests {
             spec("[runtime.p]\nimage = \"python:3.12-slim\"\nagent = \"python\"\nmin_warm = 9\n");
         let r = s.resolve_runtime("p", &Layer::default(), &opts()).unwrap();
         assert_eq!((r.min_warm, r.max_warm), (9, 9));
+    }
+
+    #[test]
+    fn a_pool_may_have_no_floor_but_needs_a_ceiling() {
+        let pool = |keys: &str| {
+            spec(&format!(
+                "[runtime.p]\nimage = \"python:3.12-slim\"\nagent = \"python\"\n{keys}\n"
+            ))
+            .resolve_runtime("p", &Layer::default(), &opts())
+        };
+        let r = pool("min_warm = 0").unwrap();
+        assert_eq!((r.min_warm, r.max_warm), (0, DEFAULT_MAX_WARM));
+
+        let err = pool("min_warm = 0\nmax_warm = 0").expect_err("a pool that can never run");
+        assert!(format!("{err}").contains("at least 1"), "{err}");
     }
 
     #[test]

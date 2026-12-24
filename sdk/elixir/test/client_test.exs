@@ -444,6 +444,25 @@ defmodule Zygo.ClientTest do
       sent = first(api).body
       assert sent["image"] == "python:3.12-slim"
       assert Base.decode64!(sent["files"]["requirements.txt"]) == "requests==2.32\n"
+      refute Map.has_key?(sent, "max_bytes")
+    end
+
+    test "a caller lowers what a set may take" do
+      api = fake()
+
+      FakeApi.answer(api, "POST", "/deps", 200, %{
+        "id" => @deps_id,
+        "state" => "failed",
+        "stopped_at" => 50_000_000
+      })
+
+      files = %{"requirements.txt" => "numpy\n"}
+
+      assert {:ok, deps} =
+               Zygo.put_deps(connect(api), "python:3.12-slim", files, max_bytes: 50_000_000)
+
+      assert deps.stopped_at == 50_000_000
+      assert first(api).body["max_bytes"] == 50_000_000
     end
 
     test "a failed build carries its log" do

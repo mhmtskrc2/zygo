@@ -660,13 +660,19 @@ export class Client {
    *
    * The build runs in a sandbox that can reach the package registries and
    * nothing else, because installing a package runs that package's code.
+   *
+   * `maxBytes` is the most the built set may take on the host's disk. It only
+   * lowers the host's own limit, 1 GiB unless the operator changed it. A build
+   * that outgrows it ends as `failed` with `stoppedAt` set.
    */
-  async putDeps(image, files) {
+  async putDeps(image, files, { maxBytes } = {}) {
     const encoded = {};
     for (const [name, content] of Object.entries(files)) {
       encoded[name] = Buffer.from(content).toString('base64');
     }
-    return depsOf(await this.#request('POST', '/deps', { body: { image, files: encoded } }));
+    const body = { image, files: encoded };
+    if (maxBytes !== undefined) body.max_bytes = maxBytes;
+    return depsOf(await this.#request('POST', '/deps', { body }));
   }
 
   /** One dependency set with its build log, or every one you can see. */
@@ -1115,6 +1121,9 @@ function depsOf(raw) {
     // same lockfile share one build and both are listed. Empty is the
     // operator's own.
     tenants: raw.tenants ?? [],
+    digests: raw.digests ?? {},
+    bytes: raw.bytes ?? 0,
+    stoppedAt: raw.stopped_at ?? null,
   };
 }
 

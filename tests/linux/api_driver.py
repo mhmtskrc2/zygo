@@ -553,11 +553,11 @@ def main() -> int:
         else:
             bad("GET /tenants/<id>", client.tenant("acme"))
 
-        pool = client.serve_runtime(
+        pool = for_acme.serve_runtime(
             "shared", {"image": image, "agent": "python", "timeout": "20s"}
         )
         if pool.get("warm", 0) >= 1:
-            ok("an operator's pool is warm, and both tenants may call it")
+            ok("the operator created a warm pool owned by acme")
         else:
             bad("POST /runtimes", pool)
 
@@ -573,6 +573,15 @@ def main() -> int:
             bad("a tenant ran another tenant's script by naming its digest")
         except zygo.NotFound:
             ok("another tenant naming that digest is refused as `not found`")
+
+        # Inline code does not need a stored digest: ownership must still
+        # refuse it before the shared namespace could expose another run.
+        for caller in [for_globex, client]:
+            try:
+                caller.run_script("shared", "def handler(e): return 'wrong owner'", {})
+                bad("another tenant or default caller entered acme's pool")
+            except zygo.NotFound:
+                ok("inline source cannot cross runtime ownership")
 
         # And a tenant may not look at the tenant list at all.
         try:
@@ -591,8 +600,52 @@ def main() -> int:
             bad("the deleted tenant's script is still in the store")
         except zygo.NotFound:
             ok("and the script really is gone from the store")
+        # The pool was acme's, so it went with them.
+        try:
+            client.stop_runtime("shared")
+            bad("the deleted tenant's pool is still registered")
+        except zygo.NotFound:
+            ok("and their pool was stopped with them")
         client.delete_tenant("globex")
-        client.stop_runtime("shared")
+
+        # --- a pool with no floor --------------------------------------------
+        #
+        # One pool per tenant is only affordable when an unused one costs
+        # nothing: it starts empty, warms for the request that needs it, gives
+        # the zygote back, and does it again.
+        print("\npools without a floor")
+
+        def zygotes(name):
+            for r in client.runtimes():
+                if r.name == name:
+                    return r.warm + r.paused
+            return None
+
+        client.serve_runtime(
+            "sleepy",
+            {
+                "image": image, "agent": "python", "timeout": "20s",
+                "min_warm": 0, "idle_timeout": "1s", "cold_after": "2s",
+            },
+        )
+        if zygotes("sleepy") == 0:
+            ok("a pool with `min_warm = 0` starts with nothing warm")
+        else:
+            bad("a pool without a floor warmed something", zygotes("sleepy"))
+        for attempt in ["first", "second"]:
+            out = client.run_script("sleepy", "def handler(e):\n    return 'up'\n", {})
+            if out.result == "up":
+                ok(f"its {attempt} request warms a zygote and is answered")
+            else:
+                bad(f"the {attempt} request to a cold pool", out)
+            deadline = time.time() + 15
+            while zygotes("sleepy") and time.time() < deadline:
+                time.sleep(0.5)
+            if zygotes("sleepy") == 0:
+                ok("and an unused pool gives its last zygote back")
+            else:
+                bad("the pool never went cold", zygotes("sleepy"))
+        client.stop_runtime("sleepy")
 
         # --- cancelling ------------------------------------------------------
         #
@@ -1193,9 +1246,9 @@ def tokens(socket_path: str, image: str) -> int:
 
         # --- a digest is still not a capability --------------------------------
 
-        pool = operator.serve_runtime("shared", {"image": image, "agent": "python", "timeout": "20s"})
+        pool = operator.for_tenant("acme").serve_runtime("shared", {"image": image, "agent": "python", "timeout": "20s"})
         if pool.get("warm", 0) >= 1:
-            ok("an operator's pool is warm, and a tenant token may call it")
+            ok("an acme-owned pool is warm, and acme's token may call it")
         else:
             bad("POST /runtimes", pool)
 
@@ -1273,6 +1326,7 @@ def tokens(socket_path: str, image: str) -> int:
         # with the right `outcome` — which is the same field a 499 and a 504
         # map from, so it is checked through the answers.
         print()
+        operator.serve_runtime("operator-usage", {"image": image, "agent": "python", "timeout": "20s"})
         counted = operator.put_script(
             "import time\n\n\ndef handler(event):\n"
             "    time.sleep(event.get('seconds', 0))\n    return 'done'\n"
@@ -1282,7 +1336,7 @@ def tokens(socket_path: str, image: str) -> int:
             if False else None
         _ = before
 
-        good = operator.run_script("shared", counted.sha256, {})
+        good = operator.run_script("operator-usage", counted.sha256, {})
         if good.result == "done":
             ok("a finished request answers, and is counted")
         else:
@@ -1297,7 +1351,7 @@ def tokens(socket_path: str, image: str) -> int:
             try:
                 answer.append(
                     operator.run_script(
-                        "shared", counted.sha256, {"seconds": 20}, key="usage-1"
+                        "operator-usage", counted.sha256, {"seconds": 20}, key="usage-1"
                     )
                 )
             except BaseException as e:  # noqa: BLE001
@@ -1316,7 +1370,7 @@ def tokens(socket_path: str, image: str) -> int:
         # A timed-out one, which is the third reading of 137.
         try:
             operator.run_script(
-                "shared", counted.sha256, {"seconds": 30}, timeout=None
+                "operator-usage", counted.sha256, {"seconds": 30}, timeout=None
             )
             bad("a request past the pool's timeout was not killed")
         except zygo.Timeout:

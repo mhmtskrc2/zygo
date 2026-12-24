@@ -17,6 +17,8 @@ is the chapter to keep open.
 | `ZYGO_SECRETS_KEY` | supervisor | The 32-byte key of the secret store, as 64 hex characters or base64. | none: secret routes refused |
 | `ZYGO_SECRETS_KEY_FILE` | supervisor | A file holding that key. Setting both is an error. | |
 | `ZYGO_ALLOW_SHARED_UID` | supervisor | `1` lets tenants be registered on a host whose user has no subordinate uid range, where every tenant's sandbox runs as the same host uid. Without it, `POST /tenants` is refused there ([chapter 23](23-security.md#hardening-your-deployment)). | unset: refused |
+| `ZYGO_DEPS_MAX` | supervisor | The most disk one dependency set may take once built, such as `512M`. A build that outgrows it is killed. A request can lower it for its own set with `max_bytes`, never raise it. | `1G` |
+| `ZYGO_DEPS_TOTAL_MAX` | supervisor | The most disk all dependency sets may take together. At the limit `POST /deps` refuses a new one with `422`. | `20G` |
 | `ZYGO_BYTECODE` | image store | `0` turns off the Python bytecode layer. | on |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `zygo api` | Same as `--otlp-endpoint`. | |
 | `OTEL_EXPORTER_OTLP_HEADERS` | `zygo api` | Extra headers for OTLP, as `key=value,key=value`. | |

@@ -120,4 +120,4 @@ throughput, and its default size should come from a measurement.
 
 ---
 
-← [ADR 0009 — The API may allow private addresses](0009-api-private-net.md) · [Contents](../README.md) · **Next: [Glossary](../glossary.md) →**
+← [ADR 0009 — The API may allow private addresses](0009-api-private-net.md) · [Contents](../README.md) · **Next: [ADR 0011 — Runtime pools have one tenant owner](0011-tenant-owned-runtime-pools.md) →**

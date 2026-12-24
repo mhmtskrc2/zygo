@@ -47,9 +47,9 @@ export const RUNTIMES = {
 };
 
 /** The pool a plugin in this language runs in. */
-export function runtimeOf(language) {
+export function runtimeOf(language, customer) {
   if (!(language in RUNTIMES)) throw new NotFound(`no runtime for ${language}; there is ${Object.keys(RUNTIMES).join(', ')}`);
-  return `plugins-${language}`;
+  return customer ? `${customer}-plugins-${language}` : `plugins-${language}`;
 }
 
 /** Everything this host knows how to do. */
@@ -66,13 +66,14 @@ export class PluginHost {
   // ---- the operator's side --------------------------------------------
 
   /**
-   * Declare one pool per language. The limits are the pool's ceiling and are
+   * Declare one pool per customer and language. The limits are the pool's ceiling and are
    * generous on purpose: what holds a plugin down is its customer's own
    * limits, which narrow these on every request.
    */
-  async start() {
+  async start(customer) {
+    if (!customer) return; // Onboarding creates tenant-owned pools.
     for (const [language, runtime] of Object.entries(RUNTIMES)) {
-      await this.operator.serveRuntime(runtimeOf(language), {
+      await this.as(customer).serveRuntime(runtimeOf(language, customer), {
         ...runtime,
         min_warm: 1,
         max_warm: 8,
@@ -89,6 +90,7 @@ export class PluginHost {
   async onboard(customer, { mem = '128M' } = {}) {
     await this.operator.createTenant(customer);
     await this.operator.setLimits(customer, { mem, pids: 64, timeout: '60s' });
+    await this.start(customer);
     const minted = await this.operator.mintToken(customer);
     this.customers.set(minted.secret, customer);
     return minted.secret;
@@ -102,7 +104,9 @@ export class PluginHost {
 
   /** Drop every pool. The reverse of `start`. */
   async stop() {
-    for (const language of Object.keys(RUNTIMES)) await this.operator.stopRuntime(runtimeOf(language));
+    for (const customer of new Set(this.customers.values())) {
+      for (const language of Object.keys(RUNTIMES)) await this.operator.stopRuntime(runtimeOf(language, customer));
+    }
   }
 
   // ---- a customer's side ------------------------------------------------
@@ -119,27 +123,27 @@ export class PluginHost {
 
   /** Register a plugin's code against its customer, by digest. Sent once. */
   async install(customer, source, language = 'python') {
-    const runtime = runtimeOf(language);
+    const runtime = runtimeOf(language, customer);
     const { sha256 } = await this.as(customer).putScript(source);
     this.languages.set(sha256, language);
     return { digest: sha256, language, runtime };
   }
 
   /** The pool this digest was installed into. Unknown to this host: 404. */
-  poolOf(digest) {
+  poolOf(digest, customer) {
     const language = this.languages.get(digest);
     if (!language) throw new NotFound('no such plugin');
-    return runtimeOf(language);
+    return runtimeOf(language, customer);
   }
 
   /** Call a plugin, under a key this host can stop it by. */
   run(customer, digest, event, key) {
-    return this.as(customer).runScript(this.poolOf(digest), digest, event, { key });
+    return this.as(customer).runScript(this.poolOf(digest, customer), digest, event, { key });
   }
 
   /** Call a plugin and yield its output as it is produced. */
   watch(customer, digest, event) {
-    return this.as(customer).streamScript(this.poolOf(digest), digest, event);
+    return this.as(customer).streamScript(this.poolOf(digest, customer), digest, event);
   }
 
   cancel(customer, key) {

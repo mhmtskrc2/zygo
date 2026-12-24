@@ -123,7 +123,7 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "post",
         path: "/runtimes",
-        summary: "Register a runtime pool: an image and a dependency set, no code.",
+        summary: "Register a runtime pool owned by the selected tenant (X-Zygo-Tenant); requires an operator credential with deploy rights.",
         who: "operator",
         deploy: true,
     },
@@ -137,7 +137,7 @@ pub const ROUTES: &[Route] = &[
     Route {
         method: "post",
         path: "/runtimes/{name}/call",
-        summary: "Run one script in a pool. `?stream=1`, `?out=1`.",
+        summary: "Run one script in your tenant’s pool. A different owner returns 404 before queueing, including inline source. `?stream=1`, `?out=1`.",
         who: "any",
         deploy: false,
     },

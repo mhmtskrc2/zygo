@@ -7,6 +7,39 @@ break things and will say so here.
 
 ## [Unreleased]
 
+### Security
+
+- Runtime pools now accept scripts only from their owning tenant. This is a
+  breaking change for shared pools: serve one pool per tenant and select that
+  tenant on calls. An operator credential with deploy rights can now create
+  and stop a runtime while selecting its tenant with `X-Zygo-Tenant`.
+  Tenant credentials still cannot deploy. Forks within one pool are not a
+  security boundary between customers.
+- A dependency build can no longer fill the host's disk. One set may take
+  1 GiB (`ZYGO_DEPS_MAX`) and is killed beyond that; all of them together
+  20 GiB (`ZYGO_DEPS_TOTAL_MAX`), after which `POST /deps` answers `422`. A
+  failed build no longer leaves its files behind.
+- The output of a build is kept only from its end, 1 MiB of it. All of it used
+  to be held in the supervisor's memory, so a package that printed without
+  pause could exhaust it.
+
+### Added
+
+- `bytes` and `digests` on a dependency set: what it takes on disk, and the
+  SHA-256 of the files it was built from.
+- `max_bytes` on `POST /deps`, and in the Python, Node and Elixir clients:
+  the most that one set may take, under the host's own limit. A build stopped
+  by a limit says which in `stopped_at`, and is built again for a caller who
+  allows it more.
+
+### Changed
+
+- `min_warm = 0` is taken as it is, where it used to count as 1: the pool
+  starts empty, its first request warms a zygote, and an unused pool gives
+  its last one back after `cold_after`. One pool per tenant would otherwise
+  keep an interpreter running for every tenant that ever ran a script.
+  `max_warm = 0` is refused.
+
 ## [0.1.10] — 2026-11-10
 
 Bandwidth limits work again on Linux 7.0, where a limited function could not

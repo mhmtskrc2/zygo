@@ -20,6 +20,9 @@ socket. What it checks, in order:
 5. `DELETE /deps/<id>` is refused while a pool is built on it, and works once
    the pool is stopped.
 
+6. A set that outgrows `ZYGO_DEPS_MAX` is killed and leaves nothing behind.
+7. `max_bytes` lowers that for one request and does not raise it.
+
 Needs `passt` and `nftables` on the host and a route to PyPI: the build
 sandbox has `network = "egress"` with the registries allowed and nothing else.
 """
@@ -267,6 +270,62 @@ def main() -> int:
             ok("and the log carries the resolver's own words")
         else:
             bad("the failure said nothing useful", f"{failed.error}\n{failed.log[-800:]}")
+
+        if built.bytes == 0 or not built.digests.get("package-lock.json"):
+            bad("a built set does not say what it takes", built)
+        else:
+            ok(f"a built set says what it takes on disk ({built.bytes >> 10} KiB)")
+
+        # A set larger than the host allows one to be. The probe sets the
+        # limit to 100 MiB; numpy and scipy together are more.
+        started = time.monotonic()
+        large = client.put_deps(
+            IMAGE, {"requirements.txt": "numpy==2.1.3\nscipy==1.14.1\n"}
+        )
+        stopped = wait_for(client, large.id)
+        if stopped.state == "failed" and "100 MiB" in (stopped.error or ""):
+            ok(f"a build that outgrows its limit is killed ({time.monotonic() - started:.0f}s)")
+        else:
+            bad("a build outgrew its limit", f"{stopped.state}: {stopped.error}")
+        tree = os.path.join(os.environ["ZYGO_DATA_HOME"], "deps", large.id, "tree")
+        if stopped.state == "failed" and not os.path.exists(tree):
+            ok("and leaves none of its files on the disk")
+        else:
+            bad("a failed build kept its files", tree)
+
+        # A caller's own limit. An empty venv is some 13 MiB and six adds
+        # next to nothing, so 5 MiB stops it and 50 MiB does not.
+        small = {"requirements.txt": "six==1.17.0\n"}
+        low = wait_for(client, client.put_deps(IMAGE, small, max_bytes=5 << 20).id)
+        if low.state == "failed" and low.stopped_at == 5 << 20 and "5 MiB" in (low.error or ""):
+            ok("a caller's `max_bytes` stops a build the host would allow")
+        else:
+            bad("`max_bytes` did not stop the build", f"{low.state}: {low.error}")
+        more = wait_for(client, client.put_deps(IMAGE, small, max_bytes=50 << 20).id)
+        if more.id == low.id and more.ready and more.stopped_at is None:
+            ok(f"and the same files with more room are built ({more.bytes >> 20} MiB)")
+        else:
+            bad("more room did not build it", f"{more.state}: {more.error}")
+        try:
+            client.put_deps(IMAGE, small, max_bytes=5 << 20)
+            bad("a set larger than `max_bytes` was handed over")
+        except zygo.ZygoError as e:
+            if "max_bytes" in str(e):
+                ok("a set already built and larger than `max_bytes` is refused")
+            else:
+                bad("the refusal was not about `max_bytes`", e)
+        raised = wait_for(
+            client,
+            client.put_deps(
+                IMAGE,
+                {"requirements.txt": "numpy==2.1.3\nscipy==1.14.1\n"},
+                max_bytes=10 << 30,
+            ).id,
+        )
+        if raised.state == "failed" and raised.stopped_at == 100 << 20:
+            ok("and `max_bytes` cannot raise the host's limit")
+        else:
+            bad("`max_bytes` raised the host's limit", f"{raised.state}: {raised.stopped_at}")
 
     print(f"\n  {PASSED} passed, {FAILED} failed")
     return 1 if FAILED else 0

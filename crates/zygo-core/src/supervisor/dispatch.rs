@@ -323,7 +323,8 @@ pub(super) fn dispatch(supervisor: &Supervisor, request: Request, greeted: &mut 
             image,
             files,
             tenant,
-        } => merge(supervisor.put_deps(&image, &files, tenant.as_deref())),
+            max_bytes,
+        } => merge(supervisor.put_deps(&image, &files, tenant.as_deref(), max_bytes)),
         Request::Deps { id, tenant } => merge(supervisor.deps(id.as_deref(), tenant.as_deref())),
         Request::DeleteDeps { id } => merge(supervisor.delete_deps(&id)),
         Request::ExecScript {

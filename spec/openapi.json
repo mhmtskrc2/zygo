@@ -654,7 +654,7 @@
             "description": "a failure, as JSON with an `error` and often a `code`"
           }
         },
-        "summary": "Register a runtime pool: an image and a dependency set, no code.",
+        "summary": "Register a runtime pool owned by the selected tenant (X-Zygo-Tenant); requires an operator credential with deploy rights.",
         "x-zygo-deploy": true,
         "x-zygo-who": "operator"
       }
@@ -720,7 +720,7 @@
             "description": "a failure, as JSON with an `error` and often a `code`"
           }
         },
-        "summary": "Run one script in a pool. `?stream=1`, `?out=1`.",
+        "summary": "Run one script in your tenant’s pool. A different owner returns 404 before queueing, including inline source. `?stream=1`, `?out=1`.",
         "x-zygo-deploy": false,
         "x-zygo-who": "any"
       }

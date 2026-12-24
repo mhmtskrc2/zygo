@@ -446,8 +446,9 @@ defmodule Zygo do
   `min_warm`, `max_warm` and the limits.
 
   Options: `:deps`, an id from `put_deps/3`; `:base_dir`; and `:secrets`, a
-  list of **names**. A pool is shared, so no value belongs to it: each call
-  gets the *calling* tenant's values from `put_secret/4`.
+  list of **names**. Each pool belongs to one tenant. Serve through an
+  operator client scoped with `for_tenant/2`, and use that tenant on calls.
+  Each call gets its tenant's values from `put_secret/4`.
 
   A pool named against a dependency set that is still building is
   `:unavailable` with `code: "deps_building"` and a `retry_after`; a client
@@ -586,15 +587,23 @@ defmodule Zygo do
   `deps/2`, or name the id in `serve_runtime/4` and let `retries:` wait.
   Idempotent by content — the same files against the same image are the
   same id.
+
+  `:max_bytes` is the most the built set may take on the host's disk. It only
+  lowers the host's own limit, 1 GiB unless the operator changed it. A build
+  that outgrows it ends as `"failed"` with `stopped_at` set.
   """
-  @spec put_deps(Client.t(), String.t(), %{String.t() => binary()}) :: result(Deps.t())
-  def put_deps(client, image, files) do
+  @spec put_deps(Client.t(), String.t(), %{String.t() => binary()}, keyword()) ::
+          result(Deps.t())
+  def put_deps(client, image, files, opts \\ []) do
     encoded = Map.new(files, fn {name, content} -> {to_string(name), Base.encode64(content)} end)
 
-    with {:ok, body} <-
-           Transport.request(client, "POST", "/deps",
-             json: %{"image" => image, "files" => encoded}
-           ) do
+    json =
+      case opts[:max_bytes] do
+        nil -> %{"image" => image, "files" => encoded}
+        max -> %{"image" => image, "files" => encoded, "max_bytes" => max}
+      end
+
+    with {:ok, body} <- Transport.request(client, "POST", "/deps", json: json) do
       {:ok, Deps.parse(body)}
     end
   end

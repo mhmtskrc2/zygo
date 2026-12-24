@@ -24,6 +24,8 @@ NODE_IMAGE=${NODE_IMAGE:-node:22-slim}
 
 ZYGO_DATA_HOME=${ZYGO_DATA_HOME:-/tmp/zdata-deps}
 export ZYGO_DATA_HOME
+# Small enough for the driver to outgrow with a real package.
+export ZYGO_DEPS_MAX=100M
 
 . "$(dirname "$0")/cgroup_harness.sh"
 clear_data_home "$ZYGO_DATA_HOME" || exit 1

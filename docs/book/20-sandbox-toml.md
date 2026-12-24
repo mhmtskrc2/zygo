@@ -124,7 +124,7 @@ least two characters of `a-z 0-9 + . -`, optionally followed by
 | Field | Values | Default | What it does |
 |---|---|---|---|
 | `isolation` | `ns` \| `gvisor` \| `vm` | `ns` | Where the wall is ([chapter 6](06-how-zygo-works.md#three-backends-one-command)). `ns` is the only backend with warm functions and networking; `gvisor` (after `zygo backend install gvisor`) and `vm` run one-shot sandboxes and refuse the rest with a reason. |
-| `seccomp` | `default` \| `strict` \| `permissive` | `default` for a function, **`strict` for a pool** | The syscall allowlist ([seccomp profiles](24-seccomp-profiles.md)). A pool with anything but `strict` gets a warning, because its zygotes are shared between tenants. Chapter 23's T2 — contracted customers' code — is `strict`, set here. |
+| `seccomp` | `default` \| `strict` \| `permissive` | `default` for a function, **`strict` for a pool** | The syscall allowlist ([seccomp profiles](24-seccomp-profiles.md)). A pool with anything but `strict` gets a warning, because requests within a tenant share its zygotes and namespaces. Chapter 23's T2 — contracted customers' code — is `strict`, set here. |
 
 ## Limits
 
@@ -208,7 +208,7 @@ above means the same thing here, except these:
 | Field | Default | What it does |
 |---|---|---|
 | `agent` (or `runtime`) | — | Which agent the zygotes run: `"python"`, `"node"`, or `{ agent = "/path" }`. A pool needs **either** `agent` **or** `cmd`, not both. |
-| `min_warm` | `1` | Zygotes kept warm whatever the load; `0` counts as `1`. |
+| `min_warm` | `1` | Zygotes kept warm whatever the load. With `0` nothing is warmed at the start, and an unused pool goes cold after `cold_after`. |
 | `max_warm` | the larger of `min_warm` and `4` | Zygotes the pool may grow to, one per second while every zygote is full. Cannot be below `min_warm`. |
 | `entry` | refused | Anything warmed into a shared zygote would be forked into every tenant's request. |
 | `seccomp` | `strict` | Unless a layer sets it. |

@@ -61,4 +61,5 @@ is the project README.
   - [ADR 0008 — A function may listen; a pool may not](book/adr/0008-listening-inside-a-sandbox.md)
   - [ADR 0009 — The API may allow private addresses](book/adr/0009-api-private-net.md)
   - [ADR 0010 — The launcher is given only the start](book/adr/0010-launcher-gets-the-start-alone.md)
+  - [ADR 0011 — Runtime pools have one tenant owner](book/adr/0011-tenant-owned-runtime-pools.md)
 - [Glossary](book/glossary.md)

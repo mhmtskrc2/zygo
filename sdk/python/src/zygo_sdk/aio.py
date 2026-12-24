@@ -522,6 +522,7 @@ class AsyncClient:
         self,
         image: str,
         files: Mapping[str, Union[str, bytes]],
+        max_bytes: Optional[int] = None,
     ) -> Deps:
         encoded = {
             name: base64.b64encode(
@@ -529,9 +530,10 @@ class AsyncClient:
             ).decode()
             for name, content in files.items()
         }
-        return Deps.parse(
-            await self._request("POST", "/deps", body={"image": image, "files": encoded})
-        )
+        body: Dict[str, Any] = {"image": image, "files": encoded}
+        if max_bytes is not None:
+            body["max_bytes"] = max_bytes
+        return Deps.parse(await self._request("POST", "/deps", body=body))
 
     async def deps(self, id: Optional[str] = None) -> Union[Deps, List[Deps]]:
         if id is None:

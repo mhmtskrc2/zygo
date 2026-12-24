@@ -44,14 +44,14 @@
 //! promised would serve requests that fail at `import`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, IoContext, Result};
 use crate::image::{ImageEntry, Store};
-use crate::sandbox::oneshot::{run_captured, tail};
+use crate::sandbox::oneshot::{run_captured_while, tail};
 use crate::sandbox::{DEFAULT_PATH, SandboxConfig};
 use crate::spec::{AllowRule, Bytes, Cpu, Duration, Mount, MountMode, Network, ResolvedFn};
 
@@ -85,6 +85,77 @@ pub const MAX_LOG_BYTES: usize = 256 * 1024;
 /// Ten minutes: the same budget `venv.rs` gives a `pip install`, which was
 /// chosen against a cold wheel cache on a slow link.
 const BUILD_TIMEOUT_SECS: u64 = 600;
+
+/// Sets [`Limits::set`], as `512M` or `2G`.
+pub const MAX_SET_ENV: &str = "ZYGO_DEPS_MAX";
+
+/// Sets [`Limits::total`], as `20G`.
+pub const MAX_TOTAL_ENV: &str = "ZYGO_DEPS_TOTAL_MAX";
+
+/// The room dependency sets may take on this host's disk.
+///
+/// The files a request carries are small and what they install need not be:
+/// a line naming one package can be gigabytes, and a `setup.py` can write
+/// whatever it likes. The build writes to the host's disk rather than to the
+/// sandbox's scratch, so nothing else bounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most one built set may take.
+    pub set: u64,
+    /// The most every set together may take.
+    pub total: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            set: 1024 * 1024 * 1024,
+            total: 20 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// What the environment asks for, over the defaults.
+    ///
+    /// A value that is not a size is an error rather than the default: the
+    /// operator who mistyped a limit believes it is in force.
+    pub fn from_env() -> Result<Limits> {
+        let default = Limits::default();
+        Ok(Limits {
+            set: size_from(MAX_SET_ENV, std::env::var(MAX_SET_ENV).ok(), default.set)?,
+            total: size_from(
+                MAX_TOTAL_ENV,
+                std::env::var(MAX_TOTAL_ENV).ok(),
+                default.total,
+            )?,
+        })
+    }
+
+    /// These limits for a caller who allows one set `max` bytes.
+    ///
+    /// It only lowers what the host allows. A caller who asks for more gets
+    /// the host's limit rather than a refusal: they said what they can live
+    /// with, not what they need.
+    pub fn at_most(self, max: Option<u64>) -> Limits {
+        Limits {
+            set: max.map_or(self.set, |max| max.min(self.set)),
+            ..self
+        }
+    }
+}
+
+fn size_from(name: &str, value: Option<String>, default: u64) -> Result<u64> {
+    let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+        return Ok(default);
+    };
+    match value.trim().parse::<Bytes>() {
+        Ok(size) if size.get() > 0 => Ok(size.get()),
+        _ => Err(invalid(format!(
+            "{name} is `{value}`, which is not a size such as 512M or 2G"
+        ))),
+    }
+}
 
 /// Which language's dependencies these are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +293,22 @@ pub struct Status {
     pub error: Option<String>,
     /// Which files were uploaded, and how big each was.
     pub files: BTreeMap<String, usize>,
+    /// The SHA-256 of each of them, in hex.
+    ///
+    /// The id is keyed on the image too, so a caller cannot work it out from
+    /// the files alone; with this, somebody who still has the files can tell
+    /// which set they built, and so which sets nothing needs any more.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub digests: BTreeMap<String, String>,
+    /// What the built set takes on disk. Zero until it is built.
+    #[serde(default)]
+    pub bytes: u64,
+    /// The limit its build outgrew, in bytes, when that is why it failed.
+    ///
+    /// The limit can be the caller's own, so this failure is not everyone's:
+    /// somebody who allows the same files more room has them built again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
     pub started_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<u64>,
@@ -244,6 +331,11 @@ impl Status {
     /// Whether a pool may be warmed against this.
     pub fn is_ready(&self) -> bool {
         self.state == State::Ready
+    }
+
+    /// Whether this failed only for want of room that `set` bytes would give.
+    pub fn outgrew_less_than(&self, set: u64) -> bool {
+        self.state == State::Failed && self.stopped_at.is_some_and(|limit| limit < set)
     }
 }
 
@@ -422,9 +514,99 @@ pub fn remove(paths: &crate::Paths, id: &str) -> Result<()> {
     }
     let dir = dir(paths, id);
     if dir.exists() {
-        std::fs::remove_dir_all(&dir).at(&dir)?;
+        remove_tree(&dir)?;
     }
     Ok(())
+}
+
+/// Remove a directory a build wrote into.
+///
+/// Its files are this user's, but the code that wrote them chose their modes,
+/// and a directory without `rwx` cannot be emptied by its own owner. So a
+/// removal that is refused opens them up and tries once more.
+fn remove_tree(dir: &Path) -> Result<()> {
+    if std::fs::remove_dir_all(dir).is_ok() {
+        return Ok(());
+    }
+    open_up(dir);
+    std::fs::remove_dir_all(dir).at(dir)
+}
+
+fn open_up(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // `file_type` does not follow a link, so neither does this.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            open_up(&entry.path());
+        }
+    }
+}
+
+/// What `dir` takes on disk, or `None` when that is more than `max` or cannot
+/// be told.
+///
+/// Every entry counts for at least one block, so that a million empty files
+/// are not nothing. A directory that may not be read counts as too much: it
+/// belongs to code that chose its mode, and what is in it is unknown. One
+/// that vanished while a build is running is only gone.
+fn size_within(dir: &Path, max: u64) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    const BLOCK: u64 = 4096;
+
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut total = 0u64;
+    let mut waiting = vec![dir.to_path_buf()];
+    while let Some(dir) = waiting.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if gone(&e) => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let meta = match entry.and_then(|e| Ok((e.metadata()?, e.path()))) {
+                Ok((meta, path)) => {
+                    if meta.is_dir() {
+                        waiting.push(path);
+                    }
+                    meta
+                }
+                Err(e) if gone(&e) => continue,
+                Err(_) => return None,
+            };
+            total = total.saturating_add((meta.blocks() * 512).max(BLOCK));
+            if total > max {
+                return None;
+            }
+        }
+    }
+    Some(total)
+}
+
+/// What every built set on this host takes together.
+pub fn total_bytes(paths: &crate::Paths) -> u64 {
+    list(paths).iter().map(|status| status.bytes).sum()
+}
+
+/// Whether there is room for another set, or the refusal that says there is
+/// not.
+///
+/// Asked before anything is recorded: a set refused for want of room leaves
+/// no trace, and the same request works once there is some.
+pub fn check_room(paths: &crate::Paths, limits: Limits) -> Result<()> {
+    let taken = total_bytes(paths);
+    if taken < limits.total {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "this host's dependency sets take {} MiB and may take {} MiB; delete the ones no \
+         pool needs, or raise {MAX_TOTAL_ENV}",
+        taken >> 20,
+        limits.total >> 20
+    )))
 }
 
 /// Record a dependency set as `building`, with its input on disk.
@@ -438,8 +620,15 @@ pub fn begin(
     input: &Input,
     image: &ImageEntry,
     tenant: Option<&str>,
+    limits: Limits,
 ) -> Result<(String, Option<Status>)> {
+    // Two callers with the same files must not both find nothing here and
+    // both start a build in the same directory.
+    static BEGINNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = BEGINNING.lock().unwrap_or_else(|e| e.into_inner());
+
     let id = input.id(&image.manifest);
+    let mut tenants: Vec<String> = tenant.map(str::to_string).into_iter().collect();
     if let Some(mut existing) = status(paths, &id) {
         // Shared by content, so this caller joins it rather than building a
         // second copy — and is added to its owners, or they would have
@@ -451,14 +640,19 @@ pub fn begin(
             existing.tenants.sort();
             write_status(paths, &existing)?;
         }
-        return Ok((id, Some(existing)));
+        if !existing.outgrew_less_than(limits.set) {
+            return Ok((id, Some(existing)));
+        }
+        // Stopped at a smaller limit than this caller's: built again, and
+        // still everyone's who asked for it.
+        tenants = existing.tenants;
     }
 
     let dir = dir(paths, &id);
     // A directory with no status is a build whose supervisor died between
     // `create_dir_all` and the first write. Start over rather than trust it.
     if dir.exists() {
-        std::fs::remove_dir_all(&dir).at(&dir)?;
+        remove_tree(&dir)?;
     }
     let input_dir = dir.join("input");
     std::fs::create_dir_all(&input_dir).at(&input_dir)?;
@@ -480,9 +674,16 @@ pub fn begin(
             .iter()
             .map(|(name, bytes)| (name.clone(), bytes.len()))
             .collect(),
+        digests: input
+            .files
+            .iter()
+            .map(|(name, bytes)| (name.clone(), hex::encode(Sha256::digest(bytes))))
+            .collect(),
+        bytes: 0,
+        stopped_at: None,
         started_ms: now_ms(),
         finished_ms: None,
-        tenants: tenant.map(str::to_string).into_iter().collect(),
+        tenants,
     };
     write_status(paths, &status)?;
     Ok((id, None))
@@ -494,20 +695,46 @@ pub fn begin(
 /// cannot start a sandbox at all, both end as `failed` with the reason in the
 /// status and the output in the log. Nothing is left saying `building` except
 /// a build that is running.
-pub fn build(paths: &crate::Paths, id: &str) -> Result<Status> {
+///
+/// A build that outgrows `limits` is killed, and a failed one leaves none of
+/// its files behind.
+pub fn build(paths: &crate::Paths, id: &str, limits: Limits) -> Result<Status> {
     let Some(mut status) = status(paths, id) else {
         return Err(invalid(format!(
             "`{id}` is not a dependency set on this host"
         )));
     };
     let store = Store::new(paths.clone());
-    let outcome = run_build(&store, &status);
+    // Builds run one at a time, so nothing else is growing meanwhile.
+    let room = limits.total.saturating_sub(total_bytes(paths));
+    let max = limits.set.min(room);
+    let tree = tree(paths, id);
+    let outcome = run_build(&store, &status, &|| size_within(&tree, max).is_some());
+    let size = size_within(&tree, max);
 
     status.finished_ms = Some(now_ms());
-    match outcome {
-        Ok((0, output)) => {
+    match (outcome, size) {
+        (Ok((_, output)), None) => {
+            write_log(paths, id, &output)?;
+            status.state = State::Failed;
+            status.stopped_at = (room >= limits.set).then_some(limits.set);
+            status.error = Some(if room < limits.set {
+                format!(
+                    "the build was stopped: this host has {} MiB left for dependency sets",
+                    room >> 20
+                )
+            } else {
+                format!(
+                    "the build was stopped: these packages take more than the {} MiB one \
+                     dependency set may",
+                    limits.set >> 20
+                )
+            });
+        }
+        (Ok((0, output)), Some(bytes)) => {
             write_log(paths, id, &output)?;
             status.state = State::Ready;
+            status.bytes = bytes;
             tracing::info!(
                 deps = id,
                 kind = status.kind.as_str(),
@@ -515,7 +742,7 @@ pub fn build(paths: &crate::Paths, id: &str) -> Result<Status> {
                 "dependency set built"
             );
         }
-        Ok((code, output)) => {
+        (Ok((code, output)), Some(_)) => {
             write_log(paths, id, &output)?;
             status.state = State::Failed;
             status.error = Some(format!(
@@ -523,10 +750,18 @@ pub fn build(paths: &crate::Paths, id: &str) -> Result<Status> {
                 tail(&output, 20)
             ));
         }
-        Err(e) => {
+        (Err(e), _) => {
             write_log(paths, id, e.to_string().as_bytes())?;
             status.state = State::Failed;
             status.error = Some(e.to_string());
+        }
+    }
+    if status.state == State::Failed {
+        // Nothing mounts a failed set, so what it got to is only disk. What
+        // cannot be removed still takes room, and is counted as all it may be.
+        if let Err(e) = remove_tree(&tree) {
+            tracing::warn!(deps = id, error = %e, "a failed build's files could not be removed");
+            status.bytes = max;
         }
     }
     write_status(paths, &status)?;
@@ -534,7 +769,11 @@ pub fn build(paths: &crate::Paths, id: &str) -> Result<Status> {
 }
 
 /// One build, in a sandbox, with the registries and nothing else.
-fn run_build(store: &Store, status: &Status) -> Result<(i32, Vec<u8>)> {
+fn run_build(
+    store: &Store,
+    status: &Status,
+    keep_going: &(dyn Fn() -> bool + Sync),
+) -> Result<(i32, Vec<u8>)> {
     let paths = store.paths();
     let reference: crate::image::Reference = status
         .image
@@ -598,7 +837,7 @@ fn run_build(store: &Store, status: &Status) -> Result<(i32, Vec<u8>)> {
         image = %image.reference,
         "building a dependency set inside the image (egress to the registries only)"
     );
-    let outcome = run_captured(&mut config, paths);
+    let outcome = run_captured_while(&mut config, paths, Some(keep_going));
     let _ = std::fs::remove_dir_all(&newroot);
     outcome
 }
@@ -686,6 +925,7 @@ pub fn fail_interrupted(paths: &crate::Paths) -> usize {
         }
         status.state = State::Failed;
         status.finished_ms = Some(now_ms());
+        let _ = remove_tree(&tree(paths, &status.id));
         status.error = Some(
             "the supervisor that was building this went away; upload the files again to \
              build it"
@@ -817,6 +1057,9 @@ mod tests {
                 state: State::Building,
                 error: None,
                 files: BTreeMap::new(),
+                digests: BTreeMap::new(),
+                bytes: 0,
+                stopped_at: None,
                 started_ms: 0,
                 finished_ms: None,
                 tenants: Vec::new(),
@@ -887,6 +1130,9 @@ mod tests {
             state: State::Building,
             error: None,
             files: BTreeMap::new(),
+            digests: BTreeMap::new(),
+            bytes: 0,
+            stopped_at: None,
             started_ms: 1,
             finished_ms: None,
             tenants: Vec::new(),
@@ -915,6 +1161,9 @@ mod tests {
             state: State::Ready,
             error: None,
             files: [("package.json".to_string(), 42)].into_iter().collect(),
+            digests: BTreeMap::new(),
+            bytes: 0,
+            stopped_at: None,
             started_ms: 7,
             finished_ms: Some(9),
             tenants: vec!["acme".into()],
@@ -926,5 +1175,137 @@ mod tests {
         remove(&paths, &id).unwrap();
         assert!(super::status(&paths, &id).is_none());
         assert!(list(&paths).is_empty());
+    }
+
+    #[test]
+    fn a_tree_is_measured_and_a_large_one_is_too_much() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/big"), vec![1u8; 100_000]).unwrap();
+        for n in 0..10 {
+            std::fs::write(dir.path().join(format!("empty-{n}")), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("/", dir.path().join("root")).unwrap();
+
+        // Twelve entries at a block each beside the file; a link to the whole
+        // disk is the link.
+        let size = size_within(dir.path(), u64::MAX).unwrap();
+        assert!((100_000 + 12 * 4096..400_000).contains(&size), "{size}");
+        assert_eq!(size_within(dir.path(), size), Some(size));
+        assert_eq!(size_within(dir.path(), size - 1), None);
+        assert_eq!(size_within(&dir.path().join("gone"), 0), Some(0));
+    }
+
+    #[test]
+    fn a_tree_its_build_locked_is_still_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        let locked = tree.join("a/b");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("file"), b"x").unwrap();
+        for path in [&locked, &tree.join("a")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+    }
+
+    #[test]
+    fn a_full_host_refuses_another_set_without_recording_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::rooted(dir.path());
+        let limits = Limits {
+            set: 100,
+            total: 1000,
+        };
+        assert!(check_room(&paths, limits).is_ok());
+
+        for (letter, bytes) in [("e", 400), ("f", 600)] {
+            let status = Status {
+                id: format!("deps_{}", letter.repeat(32)),
+                kind: Kind::Python,
+                image: "python:3.12-slim".into(),
+                manifest: "sha256:aaa".into(),
+                state: State::Ready,
+                error: None,
+                files: BTreeMap::new(),
+                digests: BTreeMap::new(),
+                bytes,
+                stopped_at: None,
+                started_ms: 1,
+                finished_ms: Some(2),
+                tenants: Vec::new(),
+            };
+            write_status(&paths, &status).unwrap();
+        }
+        assert_eq!(total_bytes(&paths), 1000);
+        let refusal = check_room(&paths, limits).unwrap_err().to_string();
+        assert!(refusal.contains(MAX_TOTAL_ENV), "{refusal}");
+    }
+
+    #[test]
+    fn a_caller_lowers_the_limit_of_one_set_and_never_raises_it() {
+        let host = Limits {
+            set: 100,
+            total: 1000,
+        };
+        assert_eq!(host.at_most(None), host);
+        assert_eq!(host.at_most(Some(40)), Limits { set: 40, ..host });
+        assert_eq!(host.at_most(Some(400)), host);
+    }
+
+    #[test]
+    fn a_set_stopped_at_a_small_limit_is_built_again_for_a_larger_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::Paths::rooted(dir.path());
+        let input = Input::read(files(&[("requirements.txt", "numpy\n")])).unwrap();
+        let image = ImageEntry {
+            reference: "python:3.12-slim".into(),
+            manifest: "sha256:aaa".into(),
+            config: String::new(),
+            layers: Vec::new(),
+            size: 0,
+            pulled_at: 0,
+            index: None,
+            platform: None,
+        };
+        let limits = |set| Limits { set, total: 1000 };
+        let begin = |tenant, set| super::begin(&paths, &input, &image, Some(tenant), limits(set));
+
+        let (id, existing) = begin("acme", 50).unwrap();
+        assert!(existing.is_none());
+        let mut failed = super::status(&paths, &id).unwrap();
+        failed.state = State::Failed;
+        failed.stopped_at = Some(50);
+        write_status(&paths, &failed).unwrap();
+
+        // No more room than before is the same answer as before.
+        let (_, same) = begin("globex", 50).unwrap();
+        assert_eq!(same.unwrap().state, State::Failed);
+
+        let (again, existing) = begin("initech", 51).unwrap();
+        assert_eq!(again, id);
+        assert!(existing.is_none());
+        let building = super::status(&paths, &id).unwrap();
+        assert_eq!(building.state, State::Building);
+        assert_eq!(building.stopped_at, None);
+        assert_eq!(building.tenants, ["acme", "globex", "initech"]);
+
+        // Any other failure is everyone's, whatever room they allow.
+        failed.stopped_at = None;
+        write_status(&paths, &failed).unwrap();
+        assert!(begin("acme", 500).unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_limit_is_a_size_or_an_error() {
+        let read = |value: Option<&str>| size_from("LIMIT", value.map(str::to_string), 7);
+        assert_eq!(read(None).unwrap(), 7);
+        assert_eq!(read(Some("")).unwrap(), 7);
+        assert_eq!(read(Some("512M")).unwrap(), 512 << 20);
+        for wrong in ["lots", "0", "-1G"] {
+            assert!(read(Some(wrong)).is_err(), "accepted {wrong}");
+        }
     }
 }

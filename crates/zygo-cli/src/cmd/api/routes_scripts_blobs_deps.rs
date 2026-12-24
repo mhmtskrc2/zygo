@@ -44,6 +44,10 @@ pub(super) async fn put_deps(
         /// File name to base64 of its bytes. Base64 because a lockfile is not
         /// always UTF-8 and JSON has no other way to carry bytes.
         files: std::collections::BTreeMap<String, String>,
+        /// The most the built set may take on disk. It lowers the host's own
+        /// limit for this request and cannot raise it.
+        #[serde(default)]
+        max_bytes: Option<u64>,
     }
     let request: PutDepsRequest = serde_json::from_slice(body).map_err(|e| {
         HttpError::new(
@@ -59,6 +63,7 @@ pub(super) async fn put_deps(
             image: request.image,
             files: request.files,
             tenant,
+            max_bytes: request.max_bytes,
         })?)
     })
     .await?;
@@ -127,6 +132,9 @@ fn deps_json(status: Option<&zygo_core::deps::Status>, log: &str) -> serde_json:
         "state": status.state.as_str(),
         "image": status.image,
         "files": status.files,
+        "digests": status.digests,
+        "bytes": status.bytes,
+        "stopped_at": status.stopped_at,
         "error": status.error,
         "started_ms": status.started_ms,
         "finished_ms": status.finished_ms,

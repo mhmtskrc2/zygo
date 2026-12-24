@@ -23,12 +23,22 @@ use super::{ControlError, Response, Supervisor};
 
 impl Supervisor {
     /// Take the files for a dependency set and start building it.
+    ///
+    /// `max_bytes` is the most the caller lets it take once built, under what
+    /// the host allows ([`crate::deps::Limits::at_most`]).
     pub fn put_deps(
         &self,
         image: &str,
         files: &BTreeMap<String, String>,
         tenant: Option<&str>,
+        max_bytes: Option<u64>,
     ) -> std::result::Result<Response, Response> {
+        if max_bytes == Some(0) {
+            return Err(Response::error(
+                ControlError::BadSpec,
+                "`max_bytes` is 0, and a dependency set takes more than that",
+            ));
+        }
         let input = crate::deps::Input::read(
             crate::deps::decode_files(files)
                 .map_err(|e| Response::error(ControlError::BadSpec, e))?,
@@ -49,14 +59,40 @@ impl Supervisor {
             ));
         };
 
-        let (id, existing) = crate::deps::begin(&self.paths, &input, &entry, tenant)
+        let limits = crate::deps::Limits::from_env()
+            .map_err(|e| Response::error(ControlError::CallFailed, e))?
+            .at_most(max_bytes);
+        let known = crate::deps::status(&self.paths, &input.id(&entry.manifest));
+        // Built for somebody who allowed it more. Handing it over would be
+        // this caller's limit not holding.
+        if let (Some(max), Some(set)) = (max_bytes, &known)
+            && set.is_ready()
+            && set.bytes > max
+        {
+            return Err(Response::error(
+                ControlError::BadSpec,
+                format!(
+                    "these packages take {} MiB, more than the {} MiB `max_bytes` allows",
+                    set.bytes >> 20,
+                    max >> 20
+                ),
+            ));
+        }
+        // Only a set this host has yet to build takes more room.
+        if known.is_none_or(|set| set.outgrew_less_than(limits.set)) {
+            crate::deps::check_room(&self.paths, limits)
+                .map_err(|e| Response::error(ControlError::AboveCeiling, e))?;
+        }
+
+        let (id, existing) = crate::deps::begin(&self.paths, &input, &entry, tenant, limits)
             .map_err(|e| Response::error(ControlError::CallFailed, e))?;
 
         if let Some(status) = existing {
             // The same files against the same image. Whatever state it is in
             // is the answer — including `failed`, which is not rebuilt: a
             // build that failed on a typo fails the same way twice, and the
-            // caller has the log.
+            // caller has the log. One that only outgrew a smaller limit than
+            // this caller's is not here: `begin` starts that one again.
             return Ok(Response::Dependencies {
                 deps: vec![status],
                 log: String::new(),
@@ -75,7 +111,7 @@ impl Supervisor {
             .name(format!("zygo-deps-{}", &building[..12]))
             .spawn(move || {
                 let _serialised = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(e) = crate::deps::build(&paths, &building) {
+                if let Err(e) = crate::deps::build(&paths, &building, limits) {
                     tracing::warn!(deps = building, error = %e, "the dependency build failed");
                 }
             })

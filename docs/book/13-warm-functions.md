@@ -468,18 +468,19 @@ zygo exec --runtime py312 --script sha256:9f2c… --entry-point monthly '{}'
 ```
 
 ```text
-  one pool, many tenants' scripts
+  one pool, one tenant's scripts
   ┌────────── pool py312 (min_warm 2, max_warm 8) ──────────────┐
   │  zygote  python + requirements, NO user code                │
   │    ├── fork ─▶ child loads script A (tenant acme) ─▶ exit   │
-  │    ├── fork ─▶ child loads script B (tenant beta) ─▶ exit   │
+  │    ├── fork ─▶ child loads script B (tenant acme) ─▶ exit   │
   │    └── fork ─▶ child loads script A again         ─▶ exit   │
   └─────────────────────────────────────────────────────────────┘
       +0.5 ms per request, against a function with its code warmed in
 ```
 
-A pool keeps `min_warm` zygotes ready whatever the load (default 1; 0 counts
-as 1) and may grow to `max_warm` under load (default the larger of `min_warm`
+A pool keeps `min_warm` zygotes ready whatever the load (default 1; with 0
+an unused pool gives back its last zygote after `cold_after`, and the next
+request waits for a new one) and may grow to `max_warm` under load (default the larger of `min_warm`
 and 4). The `min_warm` zygotes are warmed side by side, so a pool of eight
 is up in about the time of one. `--agent` is `python`, `node`, or the path
 of your own agent inside the sandbox. The +0.5 ms was measured with a different script on every
@@ -488,7 +489,7 @@ Desktop's ([chapter 25](25-performance.md#the-embedders-benchmark)). A pool
 with a `cmd` instead of an `agent` is a *warm-exec pool*: the script's path
 is passed as the last argument of `cmd` on each request.
 
-**No listener in a pool.** A pool's requests belong to different tenants and
+**No listener in a pool.** A pool's requests belong to one tenant and
 share one network namespace, so a script that opened a TCP port on loopback
 would be offering a channel to every other request in the pool. Two layers
 refuse it: `strict`, the pool default, removes the socket calls, and under it
@@ -502,10 +503,15 @@ no values: the zygotes are shared. On each request the *calling* tenant's
 values are read from the tenant secret store and written as
 `/run/secrets/<NAME>` for that one request, exactly as for a function — and
 while they exist, the request has its zygote **to itself**, so no other
-tenant's child is forked beside the files. A tenant that lacks one of the
+request's child is forked beside the files. A tenant that lacks one of the
 names is refused before anything runs. [Chapter
 14](14-limits-network-secrets.md#secrets-in-a-runtime-pool) has the rules;
 `zygo stop <name>` stops a pool as it does a function.
+
+A runtime pool is a tenant boundary: create one pool per customer and
+select that tenant on every call. Calls from another tenant return
+`not_found`. Separate forks inside one pool are not customer isolation;
+see [runtime ownership](17-api-sdk-mcp.md#runtime-ownership).
 
 ## A multi-tenant consumer on the warm path
 

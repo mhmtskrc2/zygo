@@ -38,6 +38,8 @@ pub(super) struct Actor {
     pub(super) tenant: Option<String>,
     /// May create and destroy sandboxes, scripts and tokens.
     pub(super) deploy: bool,
+    /// Whether the credential is the operator, even while acting for a tenant.
+    operator: bool,
 }
 
 /// The header an operator names a tenant with.
@@ -64,6 +66,16 @@ impl Actor {
                 StatusCode::FORBIDDEN,
                 format!("{what} is the operator's, and this request acts for tenant `{id}`"),
             )),
+        }
+    }
+
+    /// An operator may serve/stop a runtime for the selected tenant. A
+    /// tenant credential never gains deploy rights from the server flag.
+    pub(super) fn may_deploy_runtime(&self) -> Result<(), HttpError> {
+        if self.operator && self.deploy {
+            Ok(())
+        } else {
+            self.may_deploy()
         }
     }
 
@@ -131,6 +143,7 @@ pub(super) fn authorise(req: &Request<Incoming>, api: &Api) -> Result<Actor, Htt
         return Ok(Actor {
             tenant: header()?,
             deploy: api.deploy,
+            operator: true,
         });
     };
 
@@ -150,6 +163,7 @@ pub(super) fn authorise(req: &Request<Incoming>, api: &Api) -> Result<Actor, Htt
         return Ok(Actor {
             tenant: header()?,
             deploy: api.deploy,
+            operator: true,
         });
     }
 
@@ -168,6 +182,7 @@ pub(super) fn authorise(req: &Request<Incoming>, api: &Api) -> Result<Actor, Htt
         None => Ok(Actor {
             tenant: header()?,
             deploy: true,
+            operator: true,
         }),
         // A tenant token: the id comes from the token, and a header that
         // disagrees is refused rather than quietly dropped. A client that
@@ -188,6 +203,7 @@ pub(super) fn authorise(req: &Request<Incoming>, api: &Api) -> Result<Actor, Htt
             Ok(Actor {
                 tenant: Some(id.to_string()),
                 deploy: false,
+                operator: false,
             })
         }
     }
@@ -245,9 +261,23 @@ mod tests {
         let operator = |deploy| Actor {
             tenant: None,
             deploy,
+            operator: true,
         };
 
         assert!(operator(true).may_deploy().is_ok());
+        let acting = Actor {
+            tenant: Some("acme".into()),
+            ..operator(true)
+        };
+        assert!(acting.may_deploy_runtime().is_ok());
+        assert!(
+            Actor {
+                deploy: false,
+                ..acting
+            }
+            .may_deploy_runtime()
+            .is_err()
+        );
 
         let refused = operator(false)
             .may_deploy()
@@ -279,7 +309,9 @@ mod tests {
         let tenant = Actor {
             tenant: Some("acme".into()),
             deploy: true,
+            operator: false,
         };
+        assert!(tenant.may_deploy_runtime().is_err());
         for route in ROUTES_THAT_NAME_A_HOST_PATH {
             let refused = tenant
                 .may_deploy()
@@ -294,6 +326,7 @@ mod tests {
             let refused = Actor {
                 tenant: Some("acme".into()),
                 deploy,
+                operator: false,
             }
             .may_deploy()
             .expect_err("a tenant cannot deploy");

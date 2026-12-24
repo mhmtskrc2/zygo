@@ -523,12 +523,12 @@ async fn route(req: Request<Incoming>, api: &Arc<Api>) -> Result<Response<ApiBod
         (&Method::GET, ["runtimes"]) => runtimes(api, tenant).await,
         (&Method::POST, ["runtimes"]) => {
             let body = read_body(req).await?;
-            actor.may_deploy()?;
+            actor.may_deploy_runtime()?;
             serve_runtime(api, &body, tenant).await
         }
         (&Method::DELETE, ["runtimes", name]) => {
             let name = name.to_string();
-            actor.may_deploy()?;
+            actor.may_deploy_runtime()?;
             stop_runtime(api, name).await
         }
         (&Method::POST, ["runtimes", name, "call"]) => {

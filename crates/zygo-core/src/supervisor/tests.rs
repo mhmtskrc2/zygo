@@ -1112,13 +1112,19 @@ fn a_tenant_cannot_run_another_tenants_script_by_digest() {
         other => panic!("{other:?}"),
     };
 
-    // No pool is registered, so a request that got past the ownership
-    // check would fail with `no runtime named` instead — which is exactly
-    // how this test tells the two refusals apart.
+    // Runtime ownership is checked first. Each caller gets its own empty
+    // pool so this test reaches script ownership without warming a sandbox.
+    for tenant in ["a", "b"] {
+        supervisor
+            .runtimes
+            .lock()
+            .unwrap()
+            .insert(tenant.into(), owned_empty_pool(tenant, tenant, &[]));
+    }
     let by_stranger = dispatch(
         &supervisor,
         Request::ExecScript {
-            runtime: "nowhere".into(),
+            runtime: "b".into(),
             script: crate::protocol::Script {
                 path: None,
                 source: None,
@@ -1146,7 +1152,7 @@ fn a_tenant_cannot_run_another_tenants_script_by_digest() {
     let by_owner = dispatch(
         &supervisor,
         Request::ExecScript {
-            runtime: "nowhere".into(),
+            runtime: "a".into(),
             script: crate::protocol::Script {
                 path: None,
                 source: None,
@@ -1164,7 +1170,8 @@ fn a_tenant_cannot_run_another_tenants_script_by_digest() {
     );
     match by_owner {
         Response::Error { message, .. } => {
-            assert!(message.contains("no runtime"), "{message}");
+            assert!(!message.contains("no script"), "{message}");
+            assert!(!message.contains("no runtime"), "{message}");
         }
         other => panic!("{other:?}"),
     }
@@ -1443,13 +1450,73 @@ fn a_pool_that_names_secrets_needs_a_key_on_this_host() {
     assert!(supervisor.runtimes().is_empty(), "nothing was registered");
 }
 
+fn owned_empty_pool(name: &str, tenant: &str, secrets: &[&str]) -> Arc<runtime::RuntimePool> {
+    let mut pool = empty_pool(name, secrets);
+    Arc::get_mut(&mut pool).expect("sole owner").resolved.tenant = tenant.to_string();
+    pool
+}
+
+#[test]
+fn runtime_requests_cannot_cross_tenants_even_with_inline_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let supervisor = Supervisor::new(paths(&dir)).expect("supervisor");
+    supervisor.runtimes.lock().expect("runtimes").insert(
+        "acme-python".into(),
+        owned_empty_pool("acme-python", "acme", &[]),
+    );
+    for caller in [None, Some("default"), Some("globex")] {
+        let reply = supervisor.exec_script(
+            "acme-python",
+            crate::protocol::Script::inline("def handler(e): return e"),
+            serde_json::Value::Null,
+            Duration::from_secs(1),
+            caller,
+            None,
+        );
+        assert!(matches!(
+            reply,
+            Err(Response::Error {
+                code: ControlError::NotFound,
+                ..
+            })
+        ));
+        assert_eq!(
+            supervisor.runtimes.lock().unwrap()["acme-python"]
+                .gate
+                .load(),
+            (0, 0)
+        );
+    }
+    // A tenant cannot enter an old, operator-owned shared pool either.
+    supervisor
+        .runtimes
+        .lock()
+        .expect("runtimes")
+        .insert("legacy".into(), empty_pool("legacy", &[]));
+    let reply = supervisor.exec_script(
+        "legacy",
+        crate::protocol::Script::inline("def handler(e): return e"),
+        serde_json::Value::Null,
+        Duration::from_secs(1),
+        Some("acme"),
+        None,
+    );
+    assert!(matches!(
+        reply,
+        Err(Response::Error {
+            code: ControlError::NotFound,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn a_pool_request_whose_tenant_lacks_a_named_secret_is_refused_before_any_fork() {
     let dir = tempfile::tempdir().expect("tempdir");
     let supervisor = with_secret_key(&dir);
     supervisor.runtimes.lock().expect("runtimes").insert(
         "py312".into(),
-        empty_pool("py312", &["STRIPE_KEY", "DB_URL"]),
+        owned_empty_pool("py312", "acme", &["STRIPE_KEY", "DB_URL"]),
     );
     let store = supervisor.secret_store().expect("a key was set");
     store
@@ -1487,11 +1554,14 @@ fn a_pool_request_whose_tenant_lacks_a_named_secret_is_refused_before_any_fork()
         other => panic!("expected bad_spec, got {other:?}"),
     }
 
-    // The operator's own requests read the operator's own store — the
-    // `default` tenant — and are held to the same rule.
+    // Operator calls use their own pool and the default tenant's store.
+    supervisor.runtimes.lock().expect("runtimes").insert(
+        "operator-python".into(),
+        empty_pool("operator-python", &["STRIPE_KEY", "DB_URL"]),
+    );
     let refused = supervisor
         .exec_script(
-            "py312",
+            "operator-python",
             script.clone(),
             serde_json::Value::Null,
             Duration::from_secs(1),

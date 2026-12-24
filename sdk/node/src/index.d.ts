@@ -142,6 +142,12 @@ export interface Deps {
   files: Record<string, unknown>;
   /** Tenants that sent these files; empty is the operator's own. */
   tenants: string[];
+  /** The SHA-256 of each uploaded file, in hex: which set your files built. */
+  digests: Record<string, string>;
+  /** What the built set takes on the host's disk. 0 until it is built. */
+  bytes: number;
+  /** The limit in bytes the build outgrew, when that is why it failed. */
+  stoppedAt: number | null;
 }
 
 export interface FunctionStatus {
@@ -517,9 +523,14 @@ export declare class Client {
   /**
    * Build a dependency set from a lockfile, inside `image`. Answers before
    * the build finishes, with `building` true; poll {@link deps} or name the
-   * id on {@link serveRuntime} and retry the {@link Unavailable}.
+   * id on {@link serveRuntime} and retry the {@link Unavailable}. `maxBytes`
+   * lowers the host's limit on what the built set may take on disk.
    */
-  putDeps(image: string, files: Record<string, string | Uint8Array>): Promise<Deps>;
+  putDeps(
+    image: string,
+    files: Record<string, string | Uint8Array>,
+    options?: { maxBytes?: number }
+  ): Promise<Deps>;
   /** One dependency set with its build log, or every one you can see. */
   deps(id: string): Promise<Deps>;
   deps(): Promise<Deps[]>;

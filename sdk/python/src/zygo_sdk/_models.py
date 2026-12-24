@@ -355,6 +355,12 @@ class Deps:
     #: content, so two customers who send the same lockfile share one build
     #: and both are listed. Empty is the operator's own.
     tenants: List[str] = field(default_factory=list)
+    #: The SHA-256 of each uploaded file, in hex: which set your files built.
+    digests: Dict[str, str] = field(default_factory=dict)
+    #: What the built set takes on the host's disk. 0 until it is built.
+    bytes: int = 0
+    #: The limit in bytes the build outgrew, when that is why it failed.
+    stopped_at: Optional[int] = None
 
     @property
     def ready(self) -> bool:
@@ -375,6 +381,9 @@ class Deps:
             log=str(raw.get("log") or ""),
             files={str(k): int(v) for k, v in (raw.get("files") or {}).items()},
             tenants=[str(t) for t in (raw.get("tenants") or [])],
+            digests={str(k): str(v) for k, v in (raw.get("digests") or {}).items()},
+            bytes=int(raw.get("bytes") or 0),
+            stopped_at=raw.get("stopped_at"),
         )
 
 

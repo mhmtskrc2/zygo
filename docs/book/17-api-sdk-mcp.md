@@ -172,12 +172,12 @@ rights. Bodies are JSON unless marked raw; the limit is 16 MiB.
 | `GET /runtimes` | any | Pools and their load. |
 | `POST /runtimes` | deploy | Start a pool: `{name, layer, base_dir?, deps?}`. `layer.secrets` names the secrets a call may receive; values are the calling tenant's. |
 | `DELETE /runtimes/{name}` | deploy | Stop a pool. |
-| `POST /runtimes/{name}/call` | any | **Run a script in a pool**: `{script, event?, entry_point?, workspace?}`. |
+| `POST /runtimes/{name}/call` | any | **Run a script in your tenant’s pool**: `{script, event?, entry_point?, workspace?}`. Another owner returns 404 before queueing. |
 | `PUT /scripts` | any | Store a script (raw body); returns its `sha256`. |
 | `GET` / `DELETE /scripts/{digest}` | any / deploy | Check or remove one. |
 | `PUT /blobs` | any | Store a tar (raw body), for workspaces. |
 | `GET` / `DELETE /blobs/{digest}` | any / deploy | Check or remove one. |
-| `POST /deps` | any | Build a dependency set from lock files: `{image, files}`. 202 while building. |
+| `POST /deps` | any | Build a dependency set from lock files: `{image, files, max_bytes?}`. 202 while building. |
 | `GET /deps`, `GET /deps/{id}` | any | Their state, and the build log. |
 | `DELETE /deps/{id}` | deploy | Remove one no pool uses. |
 | `POST /tenants` · `GET /tenants` | op | Create or list tenants. `400` on a host whose user has no subordinate uid range, unless the supervisor runs with `ZYGO_ALLOW_SHARED_UID=1` ([chapter 23](23-security.md#hardening-your-deployment)). |
@@ -497,7 +497,7 @@ need deploy rights (see [The deploy gate](#the-deploy-gate)).
 | Health | `client.health()` | `client.health()` | `Zygo.health(client)` | anyone | no |
 | Drain the host | `client.drain(grace)` | `client.drain(grace)` | `Zygo.drain(client, grace: ms)` | operator | **yes** |
 | Register a script | `client.put_script(source)` | `client.putScript(source)` | `Zygo.put_script(client, source)` | either | no |
-| Build a dependency set | `client.put_deps(image, files)` | `client.putDeps(image, files)` | `Zygo.put_deps(client, image, files)` | either | no |
+| Build a dependency set | `client.put_deps(image, files, max_bytes=None)` | `client.putDeps(image, files, { maxBytes })` | `Zygo.put_deps(client, image, files, max_bytes: n)` | either | no |
 | How a build went | `client.deps(id)` | `client.deps(id)` | `Zygo.deps(client, id)` | own, or operator | no |
 | Stop a running request | `client.cancel(id)` | `client.cancel(id)` | `Zygo.cancel(client, id)` | own, or operator | no |
 | Limit a tenant | `client.set_limits(id, **keys)` | `client.setLimits(id, keys)` | `Zygo.set_limits(client, id, keys)` | operator | **yes** |
@@ -825,21 +825,38 @@ read one user's files. It does not protect them from a process that can read
 the supervisor's memory, and it is not a hardware root of trust. An operator
 who needs those has a KMS (a key management service).
 
+### Runtime ownership
+
+Serve a separate, uniquely named runtime for each tenant. With an operator
+credential and deploy rights, select the tenant with `X-Zygo-Tenant` on
+`POST /runtimes` (SDK: `for_tenant` / `forTenant`). The same header must be
+selected on calls; tenant tokens select their own tenant. A tenant token
+still cannot deploy, even when the server enables `--allow-deploy`.
+An omitted tenant means `default`, not permission to call any pool.
+The supervisor checks ownership before accepting workspace data or source,
+looking up a script digest, or entering the queue. A mismatch returns 404
+(`not_found`) for both inline and stored scripts, including streaming calls.
+
+Before upgrading a shared-pool deployment, stop admitting runs, drain the
+old supervisor, and recreate its pools with one owner each. Existing shared
+pools do not silently become safe. Keep subordinate uid/gid mappings enabled;
+do not use `ZYGO_ALLOW_SHARED_UID=1` for untrusted companies.
+
 ### Secrets for a runtime pool
 
-A pool's sandbox is shared by several tenants, and `/run/secrets` is one
-directory in it — so a pool holds no values. It names them, and each call is
+A pool belongs to one tenant, and `/run/secrets` is one directory in it.
+Requests within that tenant share zygotes, so a pool holds no secret values. It names them, and each call is
 given the **calling** tenant's values from the store, for that call only:
 
 ```python
-client.serve_runtime("py312", {"image": "python:3.12-slim", "agent": "python"},
+client.for_tenant("acme").serve_runtime("acme-py312", {"image": "python:3.12-slim", "agent": "python"},
                      secrets=["STRIPE_KEY"])            # names, not values
 client.put_secret("acme", "STRIPE_KEY", value)          # acme's value
-client.for_tenant("acme").run_script("py312", digest)   # reads acme's, as a file
+client.for_tenant("acme").run_script("acme-py312", digest)   # reads acme's, as a file
 ```
 
 ```js
-await client.serveRuntime('py312', { image: 'python:3.12-slim', agent: 'python' },
+await client.forTenant('acme').serveRuntime('acme-py312', { image: 'python:3.12-slim', agent: 'python' },
                           { secrets: ['STRIPE_KEY'] });
 ```
 
@@ -1104,9 +1121,9 @@ print(out.result, out.metrics.wall_ms)
 ```
 
 ```js
-await client.serveRuntime('py312', { image: 'python:3.12-slim', agent: 'python' });
-const { sha256 } = await client.putScript(source);
-const out = await client.runScript('py312', sha256, { month: '2026-09' });
+await client.forTenant('acme').serveRuntime('acme-py312', { image: 'python:3.12-slim', agent: 'python' });
+const { sha256 } = await client.forTenant('acme').putScript(source);
+const out = await client.forTenant('acme').runScript('acme-py312', sha256, { month: '2026-09' });
 ```
 
 ```elixir
@@ -1202,7 +1219,7 @@ script just imports what the lock file named.
                                 └──▶ failed ──▶ deps(id).log has the reason
 ```
 
-### Five things worth knowing
+### Seven things worth knowing
 
 * **It answers before the build finishes.** A `pip install` takes minutes,
   and an HTTP request that waited would time out in every proxy on the way.
@@ -1224,6 +1241,22 @@ script just imports what the lock file named.
   falling back to host networking.
 * **A failed build keeps its log**, on the same object as the state:
   `client.deps(id).log` is the resolver's own words.
+* **The disk it may take is limited.** One set gets 1 GiB and all of them
+  20 GiB (`ZYGO_DEPS_MAX` and `ZYGO_DEPS_TOTAL_MAX`,
+  [chapter 21](21-environment-files-exit-codes.md)). A build that outgrows its
+  share is killed and ends as `failed`; with no room left at all, `POST /deps`
+  answers `422` and records nothing. Zygo never removes a set on its own.
+  `deps()` gives each one's size in `bytes` and the SHA-256 of the files it
+  was built from in `digests`, so a caller that still has its lock files can
+  tell which sets nothing needs and delete them.
+* **A caller can ask for less.** `max_bytes` on `POST /deps` lowers the limit
+  of one set for that request, for an embedder that lets its customers name
+  packages. It cannot raise it: above the host's limit, the host's holds. A
+  build stopped by it has the limit in `stopped_at`, and the same files sent
+  later with more room are built again; any other failure is not retried. A
+  set that is already built and takes more than `max_bytes` is refused with
+  `400`. A request that joins a build in progress does not change that build's
+  limit.
 
 `client.delete_deps(id)` forgets one, and is refused while a pool is built on
 it. The pool holds a read-only mount of that directory, and removing it under

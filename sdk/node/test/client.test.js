@@ -523,6 +523,11 @@ test('a lockfile goes up as base64 and the answer is an id to poll', async () =>
       '{"name":"x"}'
     );
 
+    assert.equal('max_bytes' in sent, false);
+    assert.equal(deps.stoppedAt, null);
+    await client.putDeps('python:3.12-slim', { 'requirements.txt': 'numpy' }, { maxBytes: 50 });
+    assert.equal(JSON.parse(api.requests[1].raw).max_bytes, 50);
+
     // The reason is on the same object as the state: a caller looking at
     // `failed` wants it, and asking twice is how a client ends up not
     // showing it at all.

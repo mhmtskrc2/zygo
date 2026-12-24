@@ -14,14 +14,12 @@
 //!                                                   loads the script here
 //! ```
 //!
-//! What has to be true for several tenants to share one zygote is exactly one
-//! thing: **the zygote holds nothing of anybody's**. The script never reaches
-//! it — the supervisor writes the file into the sandbox and the `EXEC` names
-//! a path (`pool::place_script`) — and the child that loads it exits with the
-//! request. `Pool::serve_with_logs` refuses to warm a pool that was given a
-//! handler, so the claim is checked rather than intended.
+//! Each pool belongs to one tenant. Only that tenant can execute scripts in
+//! it, including when an operator acts through the control protocol. Forks
+//! within a pool share kernel namespaces and a uid; they are not a security
+//! boundary between customers. Serve a separate pool for each tenant.
 //!
-//! Scaling is deliberately plain: `min_warm` zygotes always, one more when the
+//! Scaling is deliberately plain: `min_warm` zygotes always (or none), one more when the
 //! gate says every warm one is full, and the existing idle tiering to give
 //! them back. A pool that grows on queue depth and shrinks on idleness needs
 //! no scheduler, and the two numbers an operator sets are the two they think
@@ -467,8 +465,7 @@ impl Supervisor {
     /// Run one script in a pool.
     ///
     /// The script is the request's, not the runtime's: it reaches the forked
-    /// child and dies with it, which is what lets two tenants share the
-    /// zygote it was forked from.
+    /// child and dies with it. Requests in one pool belong to the same tenant.
     pub fn exec_script(
         &self,
         name: &str,
@@ -500,10 +497,19 @@ impl Supervisor {
             sink,
             workspace,
         } = request;
+        let pool = self.runtime_named(name)?;
+        // Forks share a uid and mount/pid/network namespaces. Random temp
+        // paths and child exit do not make those a tenant boundary.
+        // Check before resolving inputs, queueing or touching any zygote.
+        if pool.resolved.tenant != tenant.unwrap_or(crate::spec::resolve::DEFAULT_TENANT) {
+            return Err(Response::error(
+                ControlError::NotFound,
+                format!("no runtime named `{name}` for this tenant"),
+            ));
+        }
         let workspace = self.resolve_workspace(workspace)?;
         let tenant_limits = self.limits_for(tenant)?;
         let script = self.script_for_request(script, tenant)?;
-        let pool = self.runtime_named(name)?;
         // Before the gate, and so before any zygote is touched: a tenant
         // that lacks a secret the pool names is told so without a fork.
         let secrets = self.secrets_for_pool_request(&pool, tenant)?;
@@ -552,8 +558,7 @@ impl Supervisor {
             return Err(Response::error(ControlError::CallFailed, e));
         }
 
-        // `tenant`, not the pool's: a pool is shared, so the request's own
-        // owner is the only answer to "who may cancel this?".
+        // Keep the caller identity for cancellation; it has matched the pool owner.
         let outcome = zygote
             .function
             .call_full(crate::pool::Call {
@@ -562,9 +567,7 @@ impl Supervisor {
                 key,
                 sink,
                 workspace,
-                // Whose limits apply: the request's tenant, not the pool's.
-                // A pool is shared, so the pool's own tenant cannot answer
-                // this — the same argument cancellation made.
+                // The caller's current limits may be tighter than at serve time.
                 tenant_limits,
                 // And whose secrets: the same answer, for the same reason.
                 secrets,
@@ -875,7 +878,9 @@ impl Supervisor {
             let warm = pool.warm_count();
             let capacity = warm.saturating_mul(pool.resolved.concurrency);
             let below_floor = warm < pool.resolved.min_warm;
-            let loaded = warm < pool.resolved.max_warm && in_flight + queued > capacity;
+            // A cold pool is warmed by the request that finds it cold
+            // (`pick_zygote`); growing it here too would warm two for one.
+            let loaded = warm > 0 && warm < pool.resolved.max_warm && in_flight + queued > capacity;
             // One at a time, deliberately: a spike that needs four more
             // zygotes gets them over four seconds, and one that was over in a
             // moment costs a single sandbox rather than a pool's worth.
@@ -973,7 +978,8 @@ impl Supervisor {
     /// of load that is now over, and giving them back is the point of having
     /// grown them. The floor is frozen when it goes quiet — one write brings
     /// it back — and never dropped, because `min_warm` is a promise about how
-    /// fast the *next* request is served.
+    /// fast the *next* request is served. A floor of zero promises nothing, so
+    /// such a pool gives back its last zygote and costs only its registration.
     pub(super) fn tier_idle_runtimes(&self, tiered: &mut super::Tiered) {
         let now = Instant::now();
         let pools: Vec<(String, Arc<RuntimePool>)> = self

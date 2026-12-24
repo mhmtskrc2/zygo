@@ -380,6 +380,20 @@ class DepsTests(unittest.TestCase):
             base64.b64decode(sent["files"]["requirements.txt"]).decode(),
             "requests==2.32\n",
         )
+        self.assertNotIn("max_bytes", sent)
+
+    def test_a_caller_lowers_what_a_set_may_take(self) -> None:
+        with FakeApi() as api:
+            api.answer(
+                "POST", "/deps", 200,
+                {"id": self.ID, "state": "failed", "stopped_at": 50_000_000},
+            )
+            with zygo.connect(api.url) as client:
+                deps = client.put_deps(
+                    "python:3.12-slim", {"requirements.txt": "numpy\n"}, max_bytes=50_000_000
+                )
+        self.assertEqual(deps.stopped_at, 50_000_000)
+        self.assertEqual(json.loads(api.requests[0]["raw"])["max_bytes"], 50_000_000)
 
     def test_a_failed_build_carries_its_log(self) -> None:
         # The reason is on the same object as the state: a caller looking at

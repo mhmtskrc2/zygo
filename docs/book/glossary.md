@@ -90,4 +90,4 @@ One line each. The chapter in brackets explains the term in full; the numbers fo
 
 ---
 
-← [ADR 0010 — The launcher is given only the start](adr/0010-launcher-gets-the-start-alone.md) · [Contents](README.md)
+← [ADR 0011 — Runtime pools have one tenant owner](adr/0011-tenant-owned-runtime-pools.md) · [Contents](README.md)

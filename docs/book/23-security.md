@@ -200,7 +200,7 @@ syscall named in the tables below is refused.
 | Seeing or signalling host processes | separate pid namespace; only the sandbox's own processes are visible | **attempted** |
 | Resource exhaustion | mandatory cgroup limits; `pids.max` always set; `memory.max` and `memory.oom.group` on each request's own cgroup | **attempted** separately by `make verify-linux` (the fork bomb is cut off at `pids.max`; the memory hog is OOM-killed inside its own cgroup and the host loses 0 MB) and `make verify-oom-linux` (in a warm function, the hog dies and the three requests beside it, and the zygote, do not) |
 | Zygote contamination | the zygote never handles a request itself; every request is a fresh process that ends in `_exit` | by construction |
-| A file left in the temp folder for the next request (or tenant) | each request's `TMPDIR` is its own folder under `/work`, which cannot be listed, removed when the request ends; a literal `/tmp/...` path is still shared by the sandbox | **attempted** (case 18, in a runtime pool) |
+| A file left in the temp folder for the next request in the same tenant | each request's `TMPDIR` is its own folder under `/work`, which cannot be listed, removed when the request ends; a literal `/tmp/...` path is still shared by the sandbox | **attempted** (case 18, in a runtime pool) |
 | A warm-exec program keeping the namespace descriptors its helper used, to `setns` back out | the helper marks every descriptor it renumbers close-on-exec before `execve`; `setns` is refused by seccomp as well | **attempted** (case 16) |
 
 ## Vectors: the network
@@ -209,29 +209,32 @@ syscall named in the tables below is refused.
 |---|---|---|
 | Reaching the host over the network | default `network = "none"`; under `egress`/`full`, RFC1918, CGNAT, link-local, loopback, multicast and reserved ranges are rejected *above* every allow rule, so a hostname that resolves into one is refused too | **attempted** by the supervisor suite, and measured from outside by the first consumer: under `--net full` the cloud metadata address, the host's own Postgres and the LAN router are all *no route*, where Docker's default bridge reaches two of the three (see [below](#measured-against-docker)) |
 | Using a resolver of one's own to dodge the allowlist | DNS is forced to one address; port 53 to anything else is rejected | **attempted** |
-| A pooled script opening a TCP listener for the other tenants' requests to reach | a pool's namespace is shared, so `bind` is handled and never granted there (Landlock, 6.7+), and `strict`, the pool default, removes the socket calls before that. A function's own namespace has no such rule: nothing from outside reaches a port opened in it ([ADR 0008](adr/0008-listening-inside-a-sandbox.md)) | **attempted** (case 20: under `strict`, and under `default` where the kernel has Landlock's network rules; below 6.7 the second is skipped) |
+| A pooled script opening a TCP listener for other requests to reach | a pool's namespace is shared, so `bind` is handled and never granted there (Landlock, 6.7+), and `strict`, the pool default, removes the socket calls before that. A function's own namespace has no such rule: nothing from outside reaches a port opened in it ([ADR 0008](adr/0008-listening-inside-a-sandbox.md)) | **attempted** (case 20: under `strict`, and under `default` where the kernel has Landlock's network rules; below 6.7 the second is skipped) |
 | Reaching a service the host bound to `127.0.0.1` only, through the sandbox's own loopback or the gateway address | `pasta` is started with `--tcp-ns none --udp-ns none --no-map-gw`: it neither splices the sandbox's loopback ports through to the host's nor answers for the gateway itself. Before 0.1.4 both were on by default, and an `allow` rule for any name on port *N* also opened the host's `127.0.0.1:N`; below Linux 6.7, every loopback port | **attempted** (case 19: under `egress` with the port allowed, under `full`, and by the gateway address with `--allow-private-net`; a host whose gateway reflects loopback ports back on its own, as a Lima VM's does, skips the last) |
 
 ## Vectors: tenant against tenant
 
-A runtime pool is one sandbox for many tenants: its zygotes are shared, and
-every process inside runs as one uid. The rows the suite attempts today are
-about one request reaching the traces of another. The rows it does not yet
-attempt are listed too, because a multi-tenant claim that rests on
-construction alone is not a tested one; [the roadmap](../../ROADMAP.md)'s
-phase 5 is that work.
+A runtime pool belongs to one tenant. The supervisor refuses another
+tenant's request before resolving its inputs or entering the pool queue,
+for both inline and stored scripts. Operator calls without a selected tenant
+belong to `default`; they do not bypass this check. See [ADR 0011](adr/0011-tenant-owned-runtime-pools.md).
+
+Forked requests in the **same** pool still share a uid and mount, pid and
+network namespaces. Random private temp names and mode 0700 do not protect
+against another process with that uid that learns the path. They are useful
+for cleanup, not isolation between customers. Each company needs its own
+pool and subordinate uid/gid mappings on the host. This does not promise
+that one tenant cannot slow a shared host: aggregate budgets and admission
+limits still matter.
 
 | Vector | Control | Status |
 |---|---|---|
-| Listing or reading another request's workspace in a shared pool | `/work` is a tmpfs of Zygo's own, mode 0311, one folder with a random name per request | **attempted** (case 14b) |
-| A handler leaving a link in its workspace, so that `?out=1` packs the supervisor's files | the workspace is walked by descriptor, `openat` with `O_NOFOLLOW` at every step, and a name is packed only if it is still a folder or a regular file when opened | **tested** by `zygo-core`'s own tests, including a name swapped after the folder was read; not yet in `make escape-linux` |
-| A file left in the temp folder for the next tenant's request | each request's `TMPDIR` is its own folder under `/work` (above) | **attempted** (case 18) |
-| A pooled script rewriting its own file, which the next request will load | `/run/script` is a read-only bind of a folder the supervisor owns on the host, so the answer is `EROFS` on every kernel; the child also checks the digest of the bytes it read | **attempted** (case 17) |
-| Tenant A running or reading tenant B's script in the same pool | scripts are bound read-only under `/run/script/<digest>` | **not yet attempted** |
-| Tenant A reading tenant B's secret file while both requests are in flight | secret files are written per request, mode 0400, and removed after | **not yet attempted** as a cross-tenant case |
-| Tenant A reaching tenant B's process through `/proc/<pid>` in a shared pool | one pid namespace and one uid for the whole pool; what one fork may read of another is what this row would test | **not yet attempted** |
-| Tenant A reaching a service tenant B started on the pool's loopback | one network namespace for the whole pool | **not yet attempted** |
-| Tenant A at its `pids` limit, with a full scratch or a spinning CPU, slowing tenant B | per-tenant cgroups under `zygo.slice/tenants/<id>` | **not measured**: no bound on B's 1-in-100 time is published |
+| Tenant B submits inline source to tenant A's pool | owner checked in the supervisor before queueing | unit tested, including default/operator and legacy pool requests |
+| Tenant B submits a stored script to tenant A's pool | same ownership check, before digest lookup | same path as inline calls |
+| A tenant token tries to deploy a pool or select another tenant | credential authority and tenant selection are separate | API authorization unit tests |
+| Requests in the same tenant learning each other's temp paths or processes | no isolation promise inside a pool; use separate tenants for separate trust boundaries | limitation |
+| A handler leaving a link in its workspace for output collection | descriptor walk with `O_NOFOLLOW` | existing workspace tests |
+| Tenant resource pressure affecting another tenant's latency | per-tenant cgroups, subject to host limits | no latency bound claimed |
 
 ## Vectors: secrets and the supervisor
 

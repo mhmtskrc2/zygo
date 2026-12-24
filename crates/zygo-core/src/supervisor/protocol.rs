@@ -277,6 +277,10 @@ pub enum Request {
         /// Whose dependency set this is. `None` is the operator's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenant: Option<String>,
+        /// The most it may take once built, when that is less than the host
+        /// allows any set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
     },
 
     /// One dependency set, with its build log (v13).

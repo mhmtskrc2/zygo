@@ -658,6 +658,7 @@ class Client:
         self,
         image: str,
         files: Mapping[str, Union[str, bytes]],
+        max_bytes: Optional[int] = None,
     ) -> Deps:
         """Build a dependency set from a lockfile, inside `image`.
 
@@ -673,6 +674,11 @@ class Client:
 
         The build runs in a sandbox that can reach the package registries and
         nothing else, because installing a package runs that package's code.
+
+        ``max_bytes`` is the most the built set may take on the host's disk.
+        It only lowers the host's own limit, 1 GiB unless the operator changed
+        it. A build that outgrows it ends as ``failed`` with ``stopped_at``
+        set.
         """
         encoded = {
             name: base64.b64encode(
@@ -680,9 +686,10 @@ class Client:
             ).decode()
             for name, content in files.items()
         }
-        return Deps.parse(
-            self._request("POST", "/deps", body={"image": image, "files": encoded})
-        )
+        body: Dict[str, Any] = {"image": image, "files": encoded}
+        if max_bytes is not None:
+            body["max_bytes"] = max_bytes
+        return Deps.parse(self._request("POST", "/deps", body=body))
 
     def deps(self, id: Optional[str] = None) -> Union[Deps, List[Deps]]:
         """One dependency set with its build log, or every one you can see."""
