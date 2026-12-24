@@ -7,6 +7,13 @@ break things and will say so here.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-24
+
+A runtime pool now belongs to one tenant, and a dependency build can no longer
+fill the host's disk. **Pools shared between tenants stop working**: serve one
+per tenant before upgrading. Everything else from 0.1.x keeps working, except
+that `min_warm = 0` now means none.
+
 ### Security
 
 - Runtime pools now accept scripts only from their owning tenant. This is a
@@ -707,7 +714,8 @@ The first public version.
 - A warm-exec request is created inside its cgroup (`CLONE_INTO_CGROUP`,
   Linux 5.7+) rather than moved there, so it never waits on that lock.
 
-[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mhmtskrc2/zygo/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/mhmtskrc2/zygo/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/mhmtskrc2/zygo/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/mhmtskrc2/zygo/compare/v0.1.7...v0.1.8
