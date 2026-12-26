@@ -268,7 +268,7 @@ struct StartedAgent {
     socket: std::os::unix::net::UnixStream,
     generation: Option<PathBuf>,
     tenant_cgroup: Option<PathBuf>,
-    script_dir: PathBuf,
+    dirs: scripts::HostDirs,
 }
 
 /// Owns the warm sandboxes.
@@ -592,12 +592,17 @@ impl Pool {
             mode,
             mut config,
             script_dir,
-            newroot: _,
+            newroot,
             tenant_cgroup,
         } = prepared
             .0
             .take()
             .expect("a prepared warm-up is started once");
+        // From here a sandbox that does not make it takes these along.
+        let dirs = scripts::HostDirs {
+            scripts: script_dir,
+            newroot,
+        };
         let backend = crate::backend::for_isolation(f.isolation, &self.config.paths)?;
 
         match mode {
@@ -607,7 +612,7 @@ impl Pool {
                 config,
                 backend.as_ref(),
                 tenant_cgroup,
-                &script_dir,
+                dirs,
             )?)))),
             Mode::Agent(_) => {
                 // A socket pair rather than a listening socket: no path,
@@ -640,7 +645,7 @@ impl Pool {
                     socket: ours,
                     generation,
                     tenant_cgroup,
-                    script_dir,
+                    dirs,
                 })))))
             }
         }
@@ -666,7 +671,7 @@ impl Pool {
             socket: ours,
             generation,
             tenant_cgroup,
-            script_dir,
+            dirs,
         } = *agent;
 
         let mut reader = crate::protocol::FrameReader::new(
@@ -733,8 +738,9 @@ impl Pool {
             agent_host_pid: sandbox.pid(),
             secrets: Mutex::new(Secrets::default()),
             scripts: Mutex::new(Scripts::default()),
-            script_dir,
+            retired: request::Retired::default(),
             _sandbox: sandbox,
+            dirs,
         })))
     }
 
@@ -747,7 +753,7 @@ impl Pool {
         mut config: crate::sandbox::SandboxConfig,
         backend: &dyn crate::backend::Backend,
         tenant_cgroup: Option<PathBuf>,
-        script_dir: &std::path::Path,
+        dirs: scripts::HostDirs,
     ) -> Result<Function> {
         // The init holds; the requests run. Two plans from one configuration:
         // the held one for the sandbox, and one with `hold` off whose
@@ -796,7 +802,8 @@ impl Pool {
             limits: f.limits.clone(),
             secrets: Mutex::new(Secrets::default()),
             scripts: Mutex::new(Scripts::default()),
-            script_dir: script_dir.to_path_buf(),
+            dirs,
+            retired: request::Retired::default(),
         })))
     }
 
@@ -807,7 +814,7 @@ impl Pool {
         _config: crate::sandbox::SandboxConfig,
         _backend: &dyn crate::backend::Backend,
         _tenant_cgroup: Option<PathBuf>,
-        _script_dir: &std::path::Path,
+        _dirs: scripts::HostDirs,
     ) -> Result<Function> {
         Err(Error::BackendUnavailable {
             backend: "pool",

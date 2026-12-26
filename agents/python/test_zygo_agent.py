@@ -850,6 +850,89 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(done["id"], "inflight")
 
 
+class HostileChildTests(unittest.TestCase):
+    """What a request writes to its own result pipe stays its own problem.
+
+    The pipe is open in the process the handler runs in, so anything at all can
+    arrive on it. Each test has one request misuse it and then checks that the
+    agent still serves the next.
+    """
+
+    SOURCE = """
+        import json, os, stat, struct
+
+        def pipe():
+            # The one FIFO above the standard streams this child holds.
+            for fd in range(3, 64):
+                try:
+                    if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                        return fd
+                except OSError:
+                    pass
+
+        def frame(body):
+            body = body if isinstance(body, bytes) else json.dumps(body).encode()
+            os.write(pipe(), struct.pack(">I", len(body)) + body)
+
+        def handler(event):
+            do = event.get("do")
+            if do == "speak_for_another":
+                frame({"type": "CHUNK", "id": "victim", "stream": "stdout", "data": "forged"})
+                frame({"type": "CHUNK", "id": "r", "stream": 7, "data": ["no"]})
+            elif do == "not_an_object":
+                frame([])
+                os._exit(0)
+            elif do == "nested":
+                frame(b"[" * 60_000 + b"]" * 60_000)
+                os._exit(0)
+            elif do == "wrong_types":
+                frame({"type": "RESULT", "id": "victim", "exit_code": "x",
+                       "stdout": 3, "error": {}, "wall_ms": -1, "peak_rss_kb": "n"})
+                os._exit(0)
+            elif do == "endless":
+                fd, block = pipe(), b"\\xff" * (1 << 20)
+                for _ in range(40):
+                    os.write(fd, block)
+                os._exit(0)
+            return "fine"
+    """
+
+    def run_one(self, do):
+        h = AgentHarness(self.SOURCE)
+        self.addCleanup(h.close)
+        h.ready()
+        h.wire.send({"type": "EXEC", "id": "r", "event": {"do": do}, "timeout_ms": 30000})
+        self.assertEqual(h.wire.recv()["type"], "FORKED")
+        h.wire.send({"type": "GO", "id": "r"})
+        messages = []
+        while not messages or messages[-1]["type"] not in ("DONE", "ERROR"):
+            messages.append(h.wire.recv())
+        self.assertEqual({m["id"] for m in messages}, {"r"}, messages)
+        self.assertEqual(h.call({})["result"], "fine", "the agent serves the next request")
+        return messages
+
+    def test_a_chunk_cannot_name_another_request(self):
+        chunk, done = self.run_one("speak_for_another")
+        self.assertEqual((chunk["type"], chunk["data"]), ("CHUNK", "forged"))
+        self.assertEqual(done["result"], "fine")
+
+    def test_a_frame_that_is_no_message_fails_its_request_only(self):
+        for do in ("not_an_object", "nested"):
+            with self.subTest(do):
+                self.assertTrue(self.run_one(do)[-1]["error"])
+
+    def test_fields_of_the_wrong_type_do_not_reach_the_supervisor(self):
+        done = self.run_one("wrong_types")[-1]
+        self.assertEqual(done["exit_code"], 1)
+        self.assertEqual((done["stdout"], done["error"]), ("", ""))
+        self.assertEqual((done["wall_ms"], done["peak_rss_kb"]), (0, 0))
+
+    def test_more_than_a_frame_is_dropped_and_reported(self):
+        done = self.run_one("endless")[-1]
+        self.assertNotEqual(done["exit_code"], 0)
+        self.assertIn("does not fit in one frame", done["error"])
+
+
 class InheritedSocketTests(unittest.TestCase):
     """The launcher hands the agent a connected socket rather than a path."""
 

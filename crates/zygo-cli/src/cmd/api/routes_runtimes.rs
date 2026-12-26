@@ -51,6 +51,7 @@ pub(super) async fn serve_runtime(
     body: &[u8],
     tenant: Option<String>,
 ) -> Result<Response<ApiBody>, HttpError> {
+    super::request::refuse_dense(body)?;
     let request: ServeRuntimeRequest = serde_json::from_slice(body).map_err(|e| {
         HttpError::new(
             StatusCode::BAD_REQUEST,
@@ -209,6 +210,7 @@ pub(super) async fn call_runtime(
         streaming,
         out,
     } = params;
+    super::request::refuse_dense(body)?;
     let request: CallRuntimeRequest = serde_json::from_slice(body).map_err(|e| {
         HttpError::new(
             StatusCode::BAD_REQUEST,

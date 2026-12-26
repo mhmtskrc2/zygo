@@ -221,14 +221,10 @@ pub fn run(
     let mut out = child.stdout.take().expect("piped");
     let mut err = child.stderr.take().expect("piped");
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out.read_to_end(&mut buf);
-        let _ = out_tx.send(buf);
+        let _ = out_tx.send(read_bounded(&mut out));
     });
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err.read_to_end(&mut buf);
-        let _ = err_tx.send(buf);
+        let _ = err_tx.send(read_bounded(&mut err));
     });
 
     let mut timed_out = false;
@@ -277,6 +273,29 @@ pub fn run(
         started: ran,
         phase,
     })
+}
+
+/// The most of one stream that is kept.
+///
+/// This process holds it, and in `zygo api` this process answers every tenant:
+/// a program that prints without pause would otherwise fill its memory well
+/// inside the deadline.
+const MAX_STREAM_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read a stream to its end, keeping the first [`MAX_STREAM_BYTES`].
+///
+/// The rest is read and thrown away rather than left in the pipe, where the
+/// program would block on it until its deadline.
+fn read_bounded(stream: &mut impl Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let _ = stream
+        .by_ref()
+        .take(MAX_STREAM_BYTES)
+        .read_to_end(&mut kept);
+    if let Ok(1..) = std::io::copy(stream, &mut std::io::sink()) {
+        kept.extend_from_slice(b"\n[zygo: the rest of the output was dropped]\n");
+    }
+    kept
 }
 
 /// Kill the child and everything it started.

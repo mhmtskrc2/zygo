@@ -18,11 +18,70 @@ use super::Message;
 /// a scratch file, not the control socket.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
+/// How much of its buffer a reader keeps between frames.
+const KEPT_BUFFER_BYTES: usize = 1024 * 1024;
+
 /// Bytes of length prefix.
 pub const HEADER_BYTES: usize = 4;
 
+/// The most memory one decoded JSON document may take.
+///
+/// A size limit on the text does not bound this: `[{"a":0},…]` spends eight
+/// bytes on an object that takes several hundred once decoded, so 32 MiB of it
+/// becomes gigabytes — in a process every tenant shares. A document of long
+/// strings, which is what a large honest result is, decodes to about its own
+/// size and never comes near.
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Roughly what an object takes before its keys: `serde_json`'s map allocates
+/// room for eleven entries at once.
+const OBJECT_COST: usize = 700;
+/// Roughly what one more value, key or array takes.
+const VALUE_COST: usize = 80;
+/// The densest text there is, `{` upon `{`, costs this much per byte.
+const SPARSE_ENOUGH: usize = MAX_DECODED_BYTES / OBJECT_COST;
+
+/// Whether decoding `body` could take more than [`MAX_DECODED_BYTES`].
+///
+/// An estimate from the punctuation outside strings, made before anything is
+/// allocated. It does not check the JSON; a document it lets through may still
+/// be refused by the parser.
+pub fn too_dense(body: &[u8]) -> bool {
+    if body.len() <= SPARSE_ENOUGH {
+        return false;
+    }
+    let mut cost = 0usize;
+    let mut in_string = false;
+    let mut bytes = body.iter();
+    while let Some(byte) = bytes.next() {
+        if in_string {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => cost += OBJECT_COST,
+            b'[' | b',' | b':' => cost += VALUE_COST,
+            _ => {}
+        }
+    }
+    cost > MAX_DECODED_BYTES
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    #[error(
+        "the JSON holds too many values: decoded it would take more than {} MiB",
+        MAX_DECODED_BYTES / (1024 * 1024)
+    )]
+    TooDense,
+
     #[error("frame of {size} bytes exceeds the {MAX_FRAME_BYTES} byte limit")]
     TooLarge { size: usize },
 
@@ -46,6 +105,19 @@ pub fn encode<M: serde::Serialize>(msg: &M) -> Result<Vec<u8>, FrameError> {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+/// Whose message a frame body is, when it is well-formed JSON that could not
+/// be decoded as a message.
+///
+/// Reads the `id` and skips the rest without building it, so it answers for a
+/// body that is nested too deeply or too dense to decode.
+fn id_of(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        id: String,
+    }
+    serde_json::from_slice::<Envelope>(body).ok().map(|e| e.id)
 }
 
 /// Decode one message from a complete frame body (no length prefix).
@@ -81,6 +153,16 @@ impl<R: Read, M: serde::de::DeserializeOwned> FrameReader<R, M> {
         self.inner
     }
 
+    /// The request a frame that [`FrameReader::read`] just refused was about.
+    ///
+    /// After a [`FrameError::Json`] or [`FrameError::TooDense`] the stream is
+    /// still at a frame boundary, so the failure is that request's and not the
+    /// connection's. `None` when the frame does not say, and for every error
+    /// that leaves the stream somewhere else.
+    pub fn refused_id(&self) -> Option<String> {
+        id_of(&self.buf)
+    }
+
     /// The stream underneath, for callers that need its descriptor.
     ///
     /// The supervisor waits for readability with a deadline before calling
@@ -114,10 +196,16 @@ impl<R: Read, M: serde::de::DeserializeOwned> FrameReader<R, M> {
         }
 
         self.buf.clear();
+        // One large frame must not cost a quiet connection its size for good.
+        self.buf.shrink_to(KEPT_BUFFER_BYTES);
         self.buf.resize(size, 0);
         let got = read_exact_or_eof(&mut self.inner, &mut self.buf)?;
         if got < size {
+            self.buf.clear();
             return Err(FrameError::Truncated { got, want: size });
+        }
+        if too_dense(&self.buf) {
+            return Err(FrameError::TooDense);
         }
         decode(&self.buf).map(Some)
     }
@@ -268,6 +356,47 @@ mod tests {
 
         let mut r: FrameReader<_, Message> = FrameReader::new(std::io::Cursor::new(stream));
         assert!(matches!(r.read(), Err(FrameError::Json(_))));
+    }
+
+    /// Eight bytes of text that decode to several hundred, four million times
+    /// over: refused before it is built, and the request named.
+    #[test]
+    fn a_dense_frame_is_refused_and_says_whose_it_was() {
+        let rows = "[{\"a\":0}".to_string() + &",{\"a\":0}".repeat(1_000_000) + "]";
+        let body = format!("{{\"type\":\"DONE\",\"id\":\"7\",\"exit_code\":0,\"result\":{rows}}}");
+        let mut stream = (body.len() as u32).to_be_bytes().to_vec();
+        stream.extend_from_slice(body.as_bytes());
+        FrameWriter::new(&mut stream).write(&ready()).unwrap();
+
+        let mut r: FrameReader<_, Message> = FrameReader::new(std::io::Cursor::new(stream));
+        assert!(matches!(r.read(), Err(FrameError::TooDense)));
+        assert_eq!(r.refused_id().as_deref(), Some("7"));
+        assert_eq!(
+            r.read().unwrap(),
+            Some(ready()),
+            "the stream is still aligned"
+        );
+    }
+
+    /// Deeper than the parser goes, and still attributable.
+    #[test]
+    fn a_frame_nested_too_deeply_says_whose_it_was() {
+        let deep = "[".repeat(5_000) + &"]".repeat(5_000);
+        let body = format!("{{\"type\":\"DONE\",\"result\":{deep},\"id\":\"9\",\"exit_code\":0}}");
+        let mut stream = (body.len() as u32).to_be_bytes().to_vec();
+        stream.extend_from_slice(body.as_bytes());
+
+        let mut r: FrameReader<_, Message> = FrameReader::new(std::io::Cursor::new(stream));
+        assert!(matches!(r.read(), Err(FrameError::Json(_))));
+        assert_eq!(r.refused_id().as_deref(), Some("9"));
+    }
+
+    #[test]
+    fn punctuation_inside_strings_costs_nothing() {
+        let csv = format!("\"{}\"", "a,b,{\\\"c\\\":[1]}\\\\".repeat(1_000_000));
+        assert!(serde_json::from_str::<String>(&csv).is_ok());
+        assert!(!too_dense(csv.as_bytes()));
+        assert!(!too_dense(b"[{},{},{}]"));
     }
 
     #[test]

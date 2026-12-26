@@ -205,6 +205,43 @@ pub(super) fn ensure_script_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove a sandbox's script directory, with whatever is still in it.
+///
+/// Opened up first: the directory is `0311`, which no process but root can
+/// list, and `remove_dir_all` lists before it deletes — so under a rootless
+/// supervisor every one of these used to stay behind.
+fn remove_script_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The two host directories a sandbox was given, removed with it.
+///
+/// A value rather than a line in each sandbox's `Drop`, so that a sandbox
+/// which never became a function — its agent did not announce itself, its
+/// launch was refused — takes them along too. Held *after* the sandbox in the
+/// structs that own both, because fields drop in order and the sandbox is to
+/// be gone first.
+#[derive(Debug)]
+pub(super) struct HostDirs {
+    /// The host side of `/run/script`: this sandbox's alone.
+    pub(super) scripts: PathBuf,
+    /// Where the sandbox's root was staged. Empty on the host's side, and
+    /// removed with `remove_dir` so that it can only ever be.
+    pub(super) newroot: PathBuf,
+}
+
+impl Drop for HostDirs {
+    fn drop(&mut self) {
+        remove_script_dir(&self.scripts);
+        let _ = std::fs::remove_dir(&self.newroot);
+    }
+}
+
 /// A directory for one sandbox's scripts, on the host.
 ///
 /// One per sandbox and never reused: a pool that is replaced must not inherit
@@ -225,6 +262,23 @@ pub(super) fn new_script_dir(paths: &Paths, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The directory cannot be listed, by design, and used to survive its
+    /// sandbox for exactly that reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_sandbox_takes_its_host_directories_along() {
+        let t = tempfile::tempdir().unwrap();
+        let (scripts, newroot) = (t.path().join("scripts"), t.path().join("warm"));
+        ensure_script_dir(&scripts).unwrap();
+        std::fs::write(scripts.join("left.py"), "pass").unwrap();
+        std::fs::create_dir(&newroot).unwrap();
+        drop(HostDirs {
+            scripts: scripts.clone(),
+            newroot: newroot.clone(),
+        });
+        assert!(!scripts.exists() && !newroot.exists());
+    }
 
     /// Where a script goes, and what it looks like when it gets there.
     ///

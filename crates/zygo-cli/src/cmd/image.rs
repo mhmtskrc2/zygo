@@ -489,7 +489,8 @@ fn print_kept(store: &Store, opts: &PruneOptions, style: &Style) {
     }
 }
 
-/// `root-<pid>` directories in `tmp/` whose process is no longer running.
+/// `root-<pid>` directories in `tmp/` whose process is no longer running, and
+/// the `warm-<name>-<pid>` ones a supervisor stages its functions on.
 ///
 /// The pid is in the name, so "is this run still going" is answerable
 /// without any bookkeeping. A directory whose pid *is* alive is left alone
@@ -505,13 +506,17 @@ fn abandoned_roots(tmp: &std::path::Path) -> Vec<std::path::PathBuf> {
         .filter_map(|entry| {
             let name = entry.file_name();
             // `root-<pid>-<random>` now, and `root-<pid>` before it.
-            let pid: i32 = name
-                .to_str()?
-                .strip_prefix("root-")?
-                .split('-')
-                .next()?
-                .parse()
-                .ok()?;
+            let name = name.to_str()?;
+            let pid: i32 = match name.strip_prefix("root-") {
+                Some(rest) => rest.split('-').next()?.parse().ok()?,
+                // `warm-<name>-<pid>-<random>`, and a name may hold dashes, so
+                // from the end.
+                None => {
+                    let mut parts = name.strip_prefix("warm-")?.rsplit('-');
+                    parts.next().filter(|random| random.len() == 16)?;
+                    parts.next()?.parse().ok()?
+                }
+            };
             let path = entry.path();
             // A minute old as well as pid-less: with a store shared between
             // containers, the pid may belong to another pid namespace and look

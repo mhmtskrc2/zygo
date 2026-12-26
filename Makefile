@@ -1,6 +1,6 @@
 .PHONY: help build test test-rust test-agent test-examples test-sdk test-sdk-python test-sdk-node test-sdk-elixir lint-linux \
         verify-mcp check check-linux test-linux \
-        verify-linux verify-supervisor-linux verify-oom-linux escape-linux dist-linux \
+        verify-linux verify-supervisor-linux verify-oom-linux verify-request-end-linux escape-linux dist-linux \
         fuzz-linux gvisor-linux verify-login-linux verify-shim verify-deps-linux \
         repro-blue-green-linux bench-record verify-api-linux verify-plugin-host verify-plugin-host-node vm-build vm-probe vm-kernel \
         verify-vm-pi use-cases-linux vm-use-cases-linux \
@@ -33,6 +33,7 @@ help:
 	@echo "verify-linux run the ns launcher isolation checks against a real kernel"
 	@echo "verify-supervisor-linux  139 end-to-end supervisor lifecycle checks"
 	@echo "verify-oom-linux  one request over its memory limit dies alone in a pool"
+	@echo "verify-request-end-linux  a request that answered leaves no process, cgroup or directory"
 	@echo "repro-blue-green-linux   the one open supervisor question, five times"
 	@echo "escape-linux attempt every known escape vector against a real kernel"
 	@echo "landlock-net-linux  Landlock's bind/connect rules, on a 6.7+ kernel"
@@ -317,6 +318,13 @@ verify-oom-linux: tests/linux/bin/zygo-linux-musl
 	docker run --rm --privileged -v "$(PWD):/src:ro" \
 		python:3.12-slim \
 		sh /src/tests/linux/verify_oom_containment.sh
+
+# A request that has answered is over: what its handler left running is
+# killed, and an answer the supervisor cannot take fails nobody else.
+verify-request-end-linux: tests/linux/bin/zygo-linux-musl
+	docker run --rm --privileged -v "$(PWD):/src:ro" \
+		python:3.12-slim \
+		sh /src/tests/linux/verify_request_end.sh
 
 verify-supervisor-linux: tests/linux/bin/zygo-linux-musl
 	docker run --rm --privileged -v "$(PWD):/src:ro" \

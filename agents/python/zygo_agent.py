@@ -82,8 +82,8 @@ class InFlight:
     """
 
     __slots__ = (
-        "request_id", "pid", "result_fd", "go_fd", "chunks", "cancelled", "go_payload", "proc",
-        "tmpdir",
+        "request_id", "pid", "result_fd", "go_fd", "received", "oversize", "cancelled",
+        "go_payload", "proc", "tmpdir",
     )
 
     def __init__(
@@ -101,7 +101,12 @@ class InFlight:
         self.pid = pid
         self.result_fd = result_fd
         self.go_fd: int | None = go_fd
-        self.chunks: list[bytes] = []
+        #: What the child has written and nobody has consumed yet. The child
+        #: runs request code and can write anything here, any amount of it, so
+        #: it is bounded and nothing in it is believed (`_collect`).
+        self.received = bytearray()
+        #: The child wrote more than one frame may hold.
+        self.oversize = False
         #: What `GO` writes to `go_fd`: one byte for a fork, which is blocked
         #: on it, and the whole request for a spawned worker, which is blocked
         #: reading its stdin.
@@ -993,6 +998,8 @@ class Agent:
 
             if time.monotonic() >= beat_at:
                 self._heartbeat()
+                self._reap_finished()
+                self._reap_orphans()
                 beat_at = time.monotonic() + HEARTBEAT_SECONDS
             if not ready:
                 continue
@@ -1114,12 +1121,21 @@ class Agent:
             chunk = os.read(request.result_fd, 64 * 1024)
         except OSError:
             chunk = b""
-        if chunk:
-            request.chunks.append(chunk)
-            self._forward_chunks(request)
+        if not chunk:
+            self._finish(request)
+            return
+        if request.oversize:
+            # Read and dropped, so the child is not left blocked on a full
+            # pipe until its deadline.
             return
 
-        self._finish(request)
+        request.received += chunk
+        self._forward_chunks(request)
+        if len(request.received) > HEADER.size + MAX_FRAME_BYTES:
+            # No frame is this long. Holding on to it would let one request
+            # fill the memory every request in this sandbox shares.
+            request.oversize = True
+            request.received = bytearray()
 
     def _forward_chunks(self, request: InFlight) -> None:
         """Send on every complete `CHUNK` the child has written so far.
@@ -1127,25 +1143,33 @@ class Agent:
         Anything that is not a `CHUNK` — the `RESULT`, or an `ERROR` — is left
         where it is for `_finish`, which is the one place that decides what a
         request's answer was. So this only ever moves output, never outcomes.
+
+        A `CHUNK` is rebuilt rather than passed on: the child names the id in
+        it, and a request must not be able to speak for another one.
         """
-        buffer = b"".join(request.chunks)
+        buffer = request.received
         at = 0
-        while True:
-            if len(buffer) - at < HEADER.size:
-                break
-            (size,) = HEADER.unpack(buffer[at : at + HEADER.size])
+        while len(buffer) - at >= HEADER.size:
+            (size,) = HEADER.unpack_from(buffer, at)
             end = at + HEADER.size + size
-            if len(buffer) < end or size > MAX_FRAME_BYTES:
+            if size > MAX_FRAME_BYTES or len(buffer) < end:
                 break
-            try:
-                message = json.loads(buffer[at + HEADER.size : end])
-            except (ValueError, UnicodeDecodeError):
+            message = _decode_child_frame(buffer[at + HEADER.size : end])
+            if message is None or message.get("type") != "CHUNK":
                 break
-            if not isinstance(message, dict) or message.get("type") != "CHUNK":
-                break
-            self._wire.send(message)
+            stream, data = message.get("stream"), message.get("data")
+            if stream in ("stdout", "stderr", "progress") and isinstance(data, str):
+                self._wire.send(
+                    {
+                        "type": "CHUNK",
+                        "id": request.request_id,
+                        "stream": stream,
+                        "data": data,
+                    }
+                )
             at = end
-        request.chunks = [buffer[at:]] if at else [buffer]
+        if at:
+            del buffer[:at]
 
     def _finish(self, request: InFlight) -> None:
         os.close(request.result_fd)
@@ -1155,7 +1179,13 @@ class Agent:
             # The supervisor never said `GO`, so the child is still blocked.
             os.close(request.go_fd)
 
-        result = _decode_result_frame(b"".join(request.chunks), request.request_id)
+        if request.oversize:
+            result = _failed_result(
+                request.request_id,
+                _too_large(f"over {MAX_FRAME_BYTES} bytes"),
+            )
+        else:
+            result = _decode_result_frame(bytes(request.received), request.request_id)
         if result is None:
             # No result means the child died on the way — an OOM kill, a
             # deadline kill, or a segfault in a C extension. Here the exit
@@ -1172,17 +1202,7 @@ class Agent:
                 exit_code, error = _exit_code(status), _death_reason(status)
             # The child is gone and did not clean up after itself.
             _remove_private_tmp(request.tmpdir)
-            result = {
-                "id": request.request_id,
-                "exit_code": exit_code,
-                "result": None,
-                "stdout": "",
-                "stderr": "",
-                "error": error,
-                "peak_rss_kb": 0,
-                "wall_ms": 0.0,
-                "cpu_ms": 0.0,
-            }
+            result = _failed_result(request.request_id, error, exit_code)
         else:
             # The child has already reported and called `_exit`; what remains
             # is the kernel tearing its address space down. Answering now and
@@ -1220,26 +1240,13 @@ class Agent:
         try:
             self._wire.send(result)
             return
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             reason = str(exc)
 
-        self._wire.send(
-            {
-                "type": "DONE",
-                "id": result.get("id"),
-                "exit_code": 1,
-                "error": (
-                    f"the handler's result does not fit in one frame ({reason}); "
-                    "return a reference to it — a path in a writable mount, an "
-                    "object key — rather than the bytes"
-                ),
-                "stdout": "",
-                "stderr": "",
-                "peak_rss_kb": result.get("peak_rss_kb", 0),
-                "wall_ms": result.get("wall_ms", 0.0),
-                "cpu_ms": result.get("cpu_ms", 0.0),
-            }
-        )
+        failed = _failed_result(result["id"], _too_large(reason))
+        for key in ("peak_rss_kb", "wall_ms", "cpu_ms"):
+            failed[key] = result.get(key, 0)
+        self._wire.send({"type": "DONE", **failed})
 
     def _open_fds(self) -> list[int]:
         """Descriptors a newly forked child must not inherit.
@@ -1404,6 +1411,33 @@ class Agent:
                 _remove_private_tmp(tmpdir)
         self._unreaped = still_running
 
+    def _reap_orphans(self) -> None:
+        """Collect what a handler started and left, once it has died.
+
+        This agent is pid 1 of its sandbox, so a process whose parent is gone
+        becomes its child. The supervisor kills such a process when the request
+        ends; until somebody waits for it, it stays in the process table and
+        counts against the function's `pids` limit, and enough of them would
+        leave no room to fork the next request.
+
+        By pid and never `waitpid(-1)`: the exit status of a request that has
+        not answered is its answer, and `_finish` is who asks for it.
+        """
+        if os.getpid() != 1:
+            return
+        try:
+            with open("/proc/self/task/1/children") as f:
+                children = {int(pid) for pid in f.read().split()}
+        except (OSError, ValueError):
+            return
+        known = {request.pid for request in self._inflight.values()}
+        known.update(pid for pid, _ in self._unreaped)
+        for pid in children - known:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+
     def _reap_all(self) -> None:
         """Block until every child is gone. Used on shutdown."""
         for pid, tmpdir in self._unreaped:
@@ -1471,12 +1505,30 @@ class _StreamingEvent(dict):
         )
 
 
+def _decode_child_frame(body) -> dict | None:
+    """One frame body as a message, or `None` when it is not one.
+
+    `RecursionError` as well as `ValueError`: the parser recurses, the child
+    decides how deep, and an exception out of here would end the agent and
+    every request it carries.
+    """
+    try:
+        message = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    return message if isinstance(message, dict) else None
+
+
 def _decode_result_frame(raw: bytes, request_id: str) -> dict | None:
     """Parse the child's single frame, or `None` if it never sent one.
 
     Usually a `RESULT`. A child that refused the request answers `ERROR`
     instead, and the `type` is kept so the caller can tell which — it is the
     difference between a `DONE` and an `ERROR` going up to the supervisor.
+
+    Rebuilt field by field, each of the type the protocol gives it. The child
+    has run request code by now, and the supervisor ends the connection over a
+    frame it cannot make sense of.
     """
     if len(raw) < HEADER.size:
         return None
@@ -1484,12 +1536,69 @@ def _decode_result_frame(raw: bytes, request_id: str) -> dict | None:
     body = raw[HEADER.size : HEADER.size + size]
     if len(body) < size:
         return None
-    try:
-        message = json.loads(body)
-    except json.JSONDecodeError:
+    message = _decode_child_frame(body)
+    if message is None:
         return None
-    message["id"] = request_id
-    return message
+
+    if message.get("type") == "ERROR":
+        # The one refusal a child makes; see `ScriptDigestMismatch`.
+        return {
+            "type": "ERROR",
+            "id": request_id,
+            "code": "handler_load",
+            "message": _str(message.get("message")),
+        }
+
+    exit_code = message.get("exit_code")
+    if type(exit_code) is not int or not 0 <= exit_code <= 255:
+        exit_code = 1
+    result = {
+        "id": request_id,
+        "exit_code": exit_code,
+        "result": message.get("result"),
+        "stdout": _str(message.get("stdout")),
+        "stderr": _str(message.get("stderr")),
+        "peak_rss_kb": int(_amount(message.get("peak_rss_kb"))),
+        "wall_ms": _amount(message.get("wall_ms")),
+        "cpu_ms": _amount(message.get("cpu_ms")),
+    }
+    if message.get("error") is not None:
+        result["error"] = _str(message["error"])
+    return result
+
+
+def _str(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _amount(value) -> float:
+    """A measurement: a number, not negative, not `NaN`, not absurd."""
+    if type(value) not in (int, float) or not 0 <= value < 2**53:
+        return 0.0
+    return float(value)
+
+
+def _failed_result(request_id: str, error: str, exit_code: int = 1) -> dict:
+    """The answer to a request that has none of its own."""
+    return {
+        "id": request_id,
+        "exit_code": exit_code,
+        "result": None,
+        "stdout": "",
+        "stderr": "",
+        "error": error,
+        "peak_rss_kb": 0,
+        "wall_ms": 0.0,
+        "cpu_ms": 0.0,
+    }
+
+
+def _too_large(reason: str) -> str:
+    return (
+        f"the handler's result does not fit in one frame ({reason}); "
+        "return a reference to it — a path in a writable mount, an "
+        "object key — rather than the bytes"
+    )
 
 
 def _exit_code(status: int) -> int:

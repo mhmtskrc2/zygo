@@ -22,6 +22,7 @@ use super::timing::{CallTiming, CpuAccounting};
 use super::{Counters, Outcome, Status};
 use crate::error::{Error, Result};
 use crate::protocol::Metrics;
+use crate::protocol::frame::{FrameError, MAX_FRAME_BYTES, too_dense};
 use crate::sandbox::SandboxState;
 
 /// A warm-exec function: a held sandbox, and a fresh process per request.
@@ -79,8 +80,11 @@ pub struct WarmExec {
     /// code arrives: the script is a **file named on a command line**, so
     /// there is no `source` shape to fall back to.
     pub(super) scripts: Mutex<Scripts>,
-    /// The host side of `/run/script`: this sandbox's alone, removed with it.
-    pub(super) script_dir: PathBuf,
+    /// This sandbox's directories on the host, `/run/script` among them.
+    /// Declared after the sandbox, so it is dropped after it.
+    pub(super) dirs: super::scripts::HostDirs,
+    /// Cgroups of answered requests still being emptied.
+    pub(super) retired: super::request::Retired,
 }
 
 impl WarmExec {
@@ -189,7 +193,7 @@ impl WarmExec {
             )));
         };
         let digest = crate::scripts::ScriptDigest::of(&source);
-        let lease = place_script(&self.scripts, &self.script_dir, digest.hex(), &source)?;
+        let lease = place_script(&self.scripts, &self.dirs.scripts, digest.hex(), &source)?;
         Ok((
             format!("{SCRIPT_DIR_IN_SANDBOX}/{}", digest.hex()),
             Some(lease),
@@ -394,7 +398,8 @@ impl WarmExec {
 
         drop(_secrets);
         if let Some(dir) = request_cgroup {
-            let _ = crate::cgroup::Hierarchy::remove(&dir);
+            let _ = crate::cgroup::kill(&dir);
+            self.retired.retire(dir);
         }
         let cleaned = Instant::now();
 
@@ -430,11 +435,17 @@ impl WarmExec {
     }
 }
 
+/// How much of its stderr a program that printed too much keeps: enough to
+/// see what it was doing.
+const KEPT_OF_TOO_MUCH: usize = 64 * 1024;
+
 /// What a warm-exec request produced on its pipes.
 struct Collected {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     timed_out: bool,
+    /// It printed more than an answer may be, and was killed for it.
+    too_much: bool,
     /// A hardening or `execve` failure reported before the program ran.
     launch_failure: Option<(crate::backend::ns::prepare::Step, i32)>,
 }
@@ -455,6 +466,7 @@ fn collect_request(
         stdout: Vec::new(),
         stderr: Vec::new(),
         timed_out: false,
+        too_much: false,
         launch_failure: None,
     };
     let mut err_buf = Vec::new();
@@ -518,6 +530,19 @@ fn collect_request(
                 0 => collected.stdout.extend_from_slice(chunk),
                 1 => collected.stderr.extend_from_slice(chunk),
                 _ => err_buf.extend_from_slice(chunk),
+            }
+            // Bounded, because this is the supervisor's memory: a program that
+            // prints without pause would otherwise fill it well inside its
+            // deadline. The frame limit is what an answer may be anyway.
+            if !killed && collected.stdout.len() + collected.stderr.len() > MAX_FRAME_BYTES {
+                collected.too_much = true;
+                killed = true;
+                kill();
+                due = Instant::now() + KILL_GRACE;
+            }
+            if collected.too_much {
+                collected.stdout = Vec::new();
+                collected.stderr.truncate(KEPT_OF_TOO_MUCH);
             }
         }
     }
@@ -620,7 +645,15 @@ fn into_outcome(c: Collected, wait_status: Option<i32>, metrics: Metrics) -> Res
     // something else has not failed to run, so its exit code stands — but its
     // answer cannot be handed on as a result, and saying so is more useful
     // than a mangled one.
-    let (result, error) = if c.timed_out {
+    let (result, error) = if c.too_much {
+        (
+            serde_json::Value::Null,
+            Some(format!(
+                "killed: the program printed more than {} MiB",
+                MAX_FRAME_BYTES / (1024 * 1024)
+            )),
+        )
+    } else if c.timed_out {
         (
             serde_json::Value::Null,
             Some("killed by SIGKILL (the deadline expired)".to_string()),
@@ -632,6 +665,11 @@ fn into_outcome(c: Collected, wait_status: Option<i32>, metrics: Metrics) -> Res
         )
     } else if stdout.trim().is_empty() {
         (serde_json::Value::Null, None)
+    } else if too_dense(stdout.as_bytes()) {
+        (
+            serde_json::Value::Null,
+            Some(FrameError::TooDense.to_string()),
+        )
     } else {
         match serde_json::from_str(&stdout) {
             Ok(value) => (value, None),

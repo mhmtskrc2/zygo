@@ -770,6 +770,11 @@ function worker(argv) {
 // Zygote
 // ---------------------------------------------------------------------------
 
+/// A measurement a worker reported: a number, finite and not negative.
+function amount(value) {
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 class Agent {
   constructor(socket, { handlerPath, mode, plan }) {
     this._handlerPath = handlerPath;
@@ -852,7 +857,7 @@ class Agent {
       } else if (message.type === 'result' && w.request) {
         w.result = message;
       } else if (message.type === 'progress' && w.request && w.request.stream) {
-        this.send({ type: 'CHUNK', id: w.request.id, stream: 'progress', data: message.data });
+        this.send({ type: 'CHUNK', id: w.request.id, stream: 'progress', data: String(message.data) });
       }
     });
     // `close`, not `exit`, for the request's answer. `exit` fires when the
@@ -922,7 +927,7 @@ class Agent {
     // request that was refused
     // produced no result to report.
     if (result && result.refused) {
-      this._error(id, result.refused.code, result.refused.message);
+      this._error(id, 'handler_load', String(result.refused.message));
       if (this._shuttingDown && this._inflight.size === 0) process.exit(0);
       return;
     }
@@ -933,12 +938,15 @@ class Agent {
       result: result && result.ok ? result.result : null,
       stdout: w.stdout.value(),
       stderr: w.stderr.value(),
-      peak_rss_kb: result ? result.peak_rss_kb : 0,
-      wall_ms: result ? result.wall_ms : 0,
-      cpu_ms: result ? result.cpu_ms : 0,
+      // The worker has run request code by now, so what it reports is
+      // checked: the supervisor cannot read a frame whose fields are not of
+      // the type the protocol gives them.
+      peak_rss_kb: Math.trunc(amount(result && result.peak_rss_kb)),
+      wall_ms: amount(result && result.wall_ms),
+      cpu_ms: amount(result && result.cpu_ms),
     };
     if (w.cancelled) done.cancelled = true;
-    if (result && !result.ok) done.error = result.error;
+    if (result && !result.ok) done.error = String(result.error);
     // A worker that died without a result — killed by its deadline, out of
     // memory, or unable to install the filter it was told to — is still
     // answered. Silence is not an acceptable outcome.

@@ -7,6 +7,35 @@ break things and will say so here.
 
 ## [Unreleased]
 
+### Security
+
+- What a handler leaves running ends with its request. A handler could start a
+  process, let go of the result pipe and return, and that process ran on past
+  the deadline for as long as the sandbox was warm. The request's cgroup is
+  now killed when it answers, and the Python agent collects the dead process.
+- A sandbox can make Unix, IPv4, IPv6 and netlink-route sockets and no other
+  kind. `AF_VSOCK`, from a virtual machine to its hypervisor, is outside
+  every network namespace, so an `egress` allowlist did not cover it; `AF_ALG`
+  and the rest open parts of the kernel no function needs. They answer
+  `EAFNOSUPPORT`.
+- An answer can no longer exhaust the supervisor, which every tenant shares. A
+  few megabytes of tiny JSON objects decode to gigabytes; JSON that would take
+  more than 256 MiB is refused before it is decoded, in an answer and in a
+  request body (`413`). A `cmd` function that prints more than 32 MiB is
+  killed, and a one-shot run over the API keeps the first 32 MiB of a stream.
+- The Python agent holds at most one frame of what a request writes to its
+  result pipe, and no longer passes on the request id in it: a request could
+  add output to another one in the same pool.
+
+### Fixed
+
+- One request's unreadable answer no longer fails the requests beside it. A
+  result nested deeper than 128 levels ended the agent's connection, and with
+  it every request in the sandbox; now that request alone fails and says why.
+- Request cgroups and the `scripts-*` and `warm-*` directories in `tmp/` are
+  removed. Under a rootless supervisor every sandbox left both directories
+  behind. `zygo prune` collects the `warm-*` ones of earlier versions.
+
 ## [0.2.0] — 2026-12-24
 
 A runtime pool now belongs to one tenant, and a dependency build can no longer

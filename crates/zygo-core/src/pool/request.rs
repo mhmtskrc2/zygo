@@ -450,6 +450,33 @@ pub(super) fn kill_request(request_cgroup: Option<&std::path::Path>, host_pid: u
     unsafe { libc::kill(host_pid as libc::pid_t, libc::SIGKILL) };
 }
 
+/// The cgroups of answered requests that the kernel has not let go of yet.
+///
+/// A request that has answered is over, and so is everything it started. The
+/// answer only says that nobody holds the result pipe any more: a handler that
+/// forked, closed its descriptors and returned leaves a process that would run
+/// on with no deadline, for as long as the sandbox is warm. So the caller
+/// kills the cgroup on the way out of *every* request, not only of one that
+/// overran, and then retires it here.
+///
+/// The kernel empties a cgroup a moment after the kill, and until then `rmdir`
+/// says it is busy. Waiting would put that moment on the request's clock, so
+/// what is still busy is kept here and tried again when the next one ends.
+#[derive(Debug, Default)]
+pub(super) struct Retired(Mutex<Vec<PathBuf>>);
+
+impl Retired {
+    /// Remove `dir`, whose processes have been killed, now or soon.
+    pub(super) fn retire(&self, dir: PathBuf) {
+        let mut waiting = self.0.lock().expect("retired");
+        waiting.push(dir);
+        waiting.retain(|dir| {
+            let _ = crate::cgroup::Hierarchy::remove(dir);
+            dir.exists()
+        });
+    }
+}
+
 /// How long the agent gets to report a killed request before it is itself
 /// declared broken.
 ///

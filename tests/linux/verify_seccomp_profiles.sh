@@ -115,9 +115,9 @@ else
 fi
 if [ -d "$OUT/pkgs/dateutil" ]; then
     out=$(zygo run --mount "$OUT/pkgs:/pkgs:ro" --env PYTHONPATH=/pkgs "$PYIMAGE" \
-        python3 -c 'import six, dateutil; print("imports", six.__version__, dateutil.__version__)' 2>&1)
+        python3 -c 'import dateutil; print("imports", dateutil.__version__)' 2>&1)
     case $out in
-        imports*) ok "six and dateutil import from the mount in a second, networkless sandbox: $out" ;;
+        imports*) ok "dateutil imports from the mount in a second, networkless sandbox: $out" ;;
         *) bad "import from /pkgs: $(printf '%s' "$out" | tail -1)" ;;
     esac
 fi

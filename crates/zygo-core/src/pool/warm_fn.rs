@@ -132,10 +132,13 @@ pub struct WarmFn {
     /// many requests each still has. See [`Scripts`] and `place_script` in
     /// `pool/scripts.rs`.
     pub(super) scripts: Mutex<Scripts>,
-    /// The host side of `/run/script`: this sandbox's alone, removed with it.
-    pub(super) script_dir: PathBuf,
+    /// Cgroups of answered requests still being emptied.
+    pub(super) retired: super::request::Retired,
     /// Kept alive: dropping it kills the sandbox.
     pub(super) _sandbox: Box<dyn crate::backend::Sandbox>,
+    /// This sandbox's directories on the host, `/run/script` among them.
+    /// Declared after the sandbox, so it is dropped after it.
+    pub(super) dirs: super::scripts::HostDirs,
 }
 
 impl WarmFn {
@@ -626,6 +629,13 @@ impl WarmFn {
         };
         let done = Instant::now();
 
+        // Whatever the handler left running stops here, before its files are
+        // collected and while its secrets are still accounted for. The cgroup
+        // itself goes below, with [`Retired`], which says why.
+        if let Some(dir) = &request_cgroup {
+            let _ = crate::cgroup::kill(dir);
+        }
+
         // Collected before the lease is dropped, which is what removes the
         // directory. A request that asked for its files back and whose handler
         // failed still gets them: the handler may have written the reason.
@@ -652,7 +662,7 @@ impl WarmFn {
         // that reads `/run/secrets` after `DONE` finds anything.
         drop(_secrets);
         if let Some(dir) = request_cgroup {
-            let _ = crate::cgroup::Hierarchy::remove(&dir);
+            self.retired.retire(dir);
         }
         let cleaned = Instant::now();
 
@@ -879,13 +889,6 @@ impl Drop for WarmFn {
         if let Some(thread) = self.replies.lock().expect("replies").take() {
             let _ = thread.join();
         }
-        // The scripts this sandbox was sent go with it. `remove_dir_all` and
-        // not `remove_dir`: a request killed at its deadline may not have run
-        // its lease's `Drop`, and one leftover file is not a reason to leave
-        // the directory — nothing else can be under here, because the
-        // directory is this sandbox's alone and only the supervisor writes
-        // into it.
-        let _ = std::fs::remove_dir_all(&self.script_dir);
     }
 }
 
@@ -941,7 +944,7 @@ impl WarmFn {
         // check of it is the only thing standing between a tenant that
         // replaces that file and the request that was going to load it.
         let digest = crate::scripts::ScriptDigest::of(&source);
-        match place_script(&self.scripts, &self.script_dir, digest.hex(), &source) {
+        match place_script(&self.scripts, &self.dirs.scripts, digest.hex(), &source) {
             Ok(lease) => {
                 script.path = Some(format!("{SCRIPT_DIR_IN_SANDBOX}/{}", digest.hex()));
                 script.digest = Some(digest.to_string());

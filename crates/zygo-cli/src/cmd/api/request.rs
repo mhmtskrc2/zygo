@@ -137,12 +137,28 @@ pub(super) async fn read_body(req: Request<Incoming>) -> Result<Bytes, HttpError
         })
 }
 
+/// Refuse a JSON body that would take far more memory decoded than sent.
+///
+/// The size limit above is on the text; see
+/// [`too_dense`](zygo_core::protocol::frame::too_dense) for why that does not
+/// bound what it becomes.
+pub(super) fn refuse_dense(body: &[u8]) -> Result<(), HttpError> {
+    if zygo_core::protocol::frame::too_dense(body) {
+        return Err(HttpError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            zygo_core::protocol::frame::FrameError::TooDense.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// An empty body is `null`, as `zygo exec` treats an empty argument: how you
 /// call a handler that takes nothing.
 pub(super) fn parse_event(body: &[u8]) -> Result<serde_json::Value, HttpError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(serde_json::Value::Null);
     }
+    refuse_dense(body)?;
     serde_json::from_slice(body)
         .map_err(|e| HttpError::new(StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")))
 }

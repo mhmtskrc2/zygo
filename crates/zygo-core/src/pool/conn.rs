@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use crate::error::{Error, Result};
-use crate::protocol::{Message, ProtocolError};
+use crate::protocol::frame::FrameError;
+use crate::protocol::{Message, Metrics, ProtocolError};
 
 /// The framed connection, with its reader and writer kept together so a request
 /// cannot interleave with another one's reply.
@@ -43,6 +44,19 @@ impl Conn {
             let message = match reader.read() {
                 Ok(Some(message)) => message,
                 Ok(None) => return conn.fail("the agent closed the connection"),
+                // The frame arrived whole and was not one this side can take:
+                // a result nested or packed beyond what may be decoded, or not
+                // shaped like a message at all. What a request returns is the
+                // handler's doing, so it is that request's failure. Ending the
+                // connection over it would fail every other request here too.
+                Err(e @ (FrameError::Json(_) | FrameError::TooDense)) => {
+                    match reader.refused_id() {
+                        Some(id) => refused(id, &e),
+                        None => {
+                            return conn.fail(&format!("the agent connection failed: {e}"));
+                        }
+                    }
+                }
                 Err(e) => return conn.fail(&format!("the agent connection failed: {e}")),
             };
             let Some(id) = message.request_id().map(str::to_string) else {
@@ -105,6 +119,20 @@ impl Conn {
             .expect("writer")
             .write(message)
             .map_err(|e| Error::from(ProtocolError::from(e)))
+    }
+}
+
+/// The answer to a request whose own answer could not be decoded.
+fn refused(id: String, why: &FrameError) -> Message {
+    Message::Done {
+        id,
+        exit_code: 1,
+        result: serde_json::Value::Null,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: Some(format!("the handler's result could not be read: {why}")),
+        cancelled: false,
+        metrics: Metrics::default(),
     }
 }
 

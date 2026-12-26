@@ -59,7 +59,9 @@ use auth::authorise;
 use host::{drain, healthz, metrics, snapshot};
 use listen::{Listen, serve};
 use reply::{ApiBody, HttpError, json};
-use request::{CallParams, Query, parse_event, read_body, request_key, timeout_header};
+use request::{
+    CallParams, Query, parse_event, read_body, refuse_dense, request_key, timeout_header,
+};
 use routes_fn::{batch, cancel, exec, list, logs, one_shot, serve_fn, stats, stop, warm};
 use routes_runtimes::{call_runtime, runtimes, serve_runtime, stop_runtime, with_out};
 use routes_scripts_blobs_deps::{
@@ -510,6 +512,7 @@ async fn route(req: Request<Incoming>, api: &Arc<Api>) -> Result<Response<ApiBod
             let name = name.to_string();
             let timeout_ms = timeout_header(&req)?;
             let body = read_body(req).await?;
+            refuse_dense(&body)?;
             let events: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|e| {
                 HttpError::new(
                     StatusCode::BAD_REQUEST,

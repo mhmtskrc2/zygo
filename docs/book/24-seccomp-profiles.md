@@ -105,6 +105,12 @@ and its relatives, which could push keystrokes into a terminal. `bpf`,
 and `unshare` are not in it; each is a large, complex part of the kernel
 that has had serious bugs.
 
+`socket` is allowed for the kinds of socket a function needs: Unix, IPv4 and
+IPv6, and the netlink protocol libc lists the network interfaces with. Every
+other family answers `EAFNOSUPPORT`, under `permissive` as well. `AF_VSOCK` is
+the reason: it runs from a virtual machine to its hypervisor, outside every
+network namespace, so the rules of `network = "egress"` never saw it.
+
 ## `strict`
 
 `strict` is `default` without the calls that *open* network connections:

@@ -298,6 +298,7 @@ pub(super) async fn serve_fn(
     body: &[u8],
     tenant: Option<String>,
 ) -> Result<Response<ApiBody>, HttpError> {
+    super::request::refuse_dense(body)?;
     let request: ServeRequest = serde_json::from_slice(body).map_err(|e| {
         HttpError::new(
             StatusCode::BAD_REQUEST,
@@ -407,6 +408,7 @@ struct RunRequest {
 /// launch is documented there. Here it runs on a blocking thread, because it
 /// is synchronous and the runtime this API uses is not.
 pub(super) async fn one_shot(api: &Arc<Api>, body: &[u8]) -> Result<Response<ApiBody>, HttpError> {
+    super::request::refuse_dense(body)?;
     let request: RunRequest = serde_json::from_slice(body).map_err(|e| {
         HttpError::new(
             StatusCode::BAD_REQUEST,

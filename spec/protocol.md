@@ -346,6 +346,10 @@ own:
 
 The agent must not drop fields on the way.
 
+A `DONE` whose `result` is nested deeper than 128 levels, or that would take
+more than 256 MiB once decoded, is answered by the supervisor as a failed
+request. The connection and the requests beside it carry on.
+
 If the child dies without sending a `RESULT` — an OOM kill, a deadline kill, a
 segfault in a C extension — the agent synthesises a `DONE` with a non-zero
 `exit_code` and an `error` describing the death. Silence is not an acceptable
@@ -526,6 +530,11 @@ child filter, and nothing about the warmed-handler path exercises that.
     ends nothing for the agent, whose own descriptor is separate. `zygo agent
     test` does not check this yet; the Python agent's own tests do, by trying
     to write a forged `DONE` from a handler.
+14. **What the child sends is not believed.** Handler code runs in the process
+    that writes the `RESULT` and the `CHUNK`s, so the agent holds no more than
+    one frame of it, puts the request's own `id` on what it forwards, and
+    replaces a field that is not of the type given here. A frame it cannot
+    read fails that request and nothing else.
 
 ### Strongly recommended
 - **Import nothing lazily on the request path.** Every module the child touches

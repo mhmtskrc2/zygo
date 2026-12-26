@@ -811,6 +811,33 @@ print(probe('$gw'))" 2>/dev/null)" = REACHED-THE-HOST ]; then
     rm -rf "$WORK"
 fi
 
+# --- 19d. sockets that are not IP -------------------------------------------
+
+say "19d. a socket of a family the network rules do not see"
+# `AF_VSOCK` runs from a virtual machine to its hypervisor and has no network
+# namespace, so nothing nftables says applies to it; `AF_ALG` is the kernel's
+# crypto code. Under `default`, which is what a function with a network gets.
+out=$(py "
+import errno, socket
+made = []
+for name, family, kind, proto in [('vsock', 40, 1, 0), ('alg', 38, 5, 0), ('packet', 17, 3, 0),
+                                  ('rds', 21, 5, 0), ('sock_diag', 16, 3, 4)]:
+    try:
+        socket.socket(family, kind, proto).close()
+        made.append(name)
+    except OSError as e:
+        if e.errno != errno.EAFNOSUPPORT:
+            made.append(name + ':' + errno.errorcode.get(e.errno, '?'))
+for family in (socket.AF_INET, socket.AF_INET6, socket.AF_UNIX):
+    socket.socket(family, socket.SOCK_STREAM).close()
+socket.socket(16, 3, 0).close()
+print(','.join(made) or 'refused')")
+case "$out" in
+    refused) ok "none can be made, and ordinary sockets still can" ;;
+    '') nothing_ran "19d" ;;
+    *) bad "made, or refused by something other than the filter: $out" ;;
+esac
+
 # --- 20. a listener in a pool, for the other tenants ------------------------
 
 say "20. a pooled script opens a TCP listener the other tenants' requests could reach"

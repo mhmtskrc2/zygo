@@ -58,6 +58,8 @@ const OFF_ARCH: u32 = 4;
 const OFF_ARG0_LO: u32 = 16;
 /// Low 32 bits of `args[1]` — `ioctl`'s request number.
 const OFF_ARG1_LO: u32 = 24;
+/// Low 32 bits of `args[2]` — `socket`'s protocol.
+const OFF_ARG2_LO: u32 = 32;
 
 // Filter return values.
 const RET_ALLOW: u32 = 0x7fff_0000;
@@ -99,6 +101,10 @@ enum Label {
     Kill,
     CloneCheck,
     IoctlCheck,
+    SocketCheck,
+    NetlinkCheck,
+    /// `EAFNOSUPPORT`: the answer for a kind of socket no profile makes.
+    NoFamily,
     /// The start of the one-comparison-per-syscall chain.
     Chain,
     /// Just past an island, for the jump that steps over it.
@@ -800,6 +806,26 @@ pub fn allowed_names(profile: SeccompProfile) -> Vec<&'static str> {
 /// relied on. `TIOCLINUX` reaches the same input queue by another route.
 pub const DENIED_IOCTLS: &[(&str, u32)] = &[("TIOCSTI", 0x5412), ("TIOCLINUX", 0x541C)];
 
+/// The address families a sandbox may make a socket of, on every profile that
+/// makes sockets at all: Unix, IPv4 and IPv6. `AF_NETLINK` besides, for the one
+/// protocol in `NETLINK_ROUTE`.
+///
+/// The number of the syscall says nothing about which part of the kernel it
+/// opens, and the network rules of a sandbox are rules about IP. `AF_VSOCK`
+/// goes from a guest to its hypervisor and belongs to no network namespace, so
+/// no nftables rule ever sees it: on a virtual machine, `network = "egress"`
+/// did not cover it. `AF_ALG` hands unprivileged input to the kernel's
+/// crypto code, and it, `AF_PACKET`, `AF_TIPC`, `AF_RDS` and the rest have been
+/// where a good share of the kernel's local privilege escalations were found.
+/// Nothing a function does needs one.
+///
+/// Refused with `EAFNOSUPPORT`, which is what a kernel built without the
+/// family answers and what a program that probes for one falls back from.
+pub const SOCKET_FAMILIES: &[(&str, u32)] = &[("AF_UNIX", 1), ("AF_INET", 2), ("AF_INET6", 10)];
+const AF_NETLINK: u32 = 16;
+/// How libc lists the interfaces, which `getaddrinfo` does.
+const NETLINK_ROUTE: u32 = 0;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SeccompError {
     #[error("internal: a seccomp branch target was never defined")]
@@ -833,9 +859,12 @@ pub enum SeccompError {
 ///   load  nr
 ///   jeq   clone             -> clone_check ; allowed, but not with CLONE_NEW*
 ///   jeq   ioctl             -> ioctl_check ; allowed, but not TIOCSTI
+///   jeq   socket            -> socket_check; allowed, for a few families
 ///   goto  chain
 /// clone_check:  load args[0]; and CLONE_NEW*; jeq 0 -> allow, else deny
 /// ioctl_check:  load args[1]; jeq <denied request> -> deny; ...; goto allow
+/// socket_check: load args[0]; jeq <family> -> allow; ...; netlink: args[2] is
+///               NETLINK_ROUTE -> allow; else ret ERRNO(EAFNOSUPPORT)
 /// chain:
 ///   jeq   <allowed>         -> allow       ; one comparison per syscall
 ///   ...                                    ; every 64: an island of the
@@ -865,6 +894,7 @@ fn build(names: &[&str]) -> Result<Vec<SockFilter>, SeccompError> {
     }
     let clone_nr = syscalls::number("clone");
     let ioctl_nr = syscalls::number("ioctl").filter(|_| names.contains(&"ioctl"));
+    let socket_nr = syscalls::number("socket").filter(|_| names.contains(&"socket"));
     // `clone3` takes its flags in a struct the filter cannot read, so a
     // profile that inspects `clone`'s flags cannot allow it. But it must not
     // answer `EPERM` either: glibc's `pthread_create` tries `clone3` first and
@@ -875,10 +905,10 @@ fn build(names: &[&str]) -> Result<Vec<SockFilter>, SeccompError> {
     // profile answers `ENOSYS` for the same reason.
     let clone3_nosys = syscalls::number("clone3").filter(|_| !names.contains(&"clone3"));
 
-    // These two are compared against their arguments, not merely their number.
+    // These three are compared against their arguments, not merely their number.
     let simple: Vec<u32> = names
         .iter()
-        .filter(|n| **n != "clone" && **n != "ioctl")
+        .filter(|n| !["clone", "ioctl", "socket"].contains(n))
         .filter_map(|n| syscalls::number(n))
         .collect();
 
@@ -900,9 +930,12 @@ fn build(names: &[&str]) -> Result<Vec<SockFilter>, SeccompError> {
     if let Some(nr) = ioctl_nr {
         asm.jeq(nr, Label::IoctlCheck, Label::Next);
     }
+    if let Some(nr) = socket_nr {
+        asm.jeq(nr, Label::SocketCheck, Label::Next);
+    }
     asm.goto(Label::Chain);
 
-    // The two argument checks sit here, near the top, rather than after the
+    // The argument checks sit here, near the top, rather than after the
     // chain: the branches that reach them are the first few instructions, and
     // the far end of a long chain would be out of their reach.
     if clone_nr.is_some() {
@@ -917,6 +950,18 @@ fn build(names: &[&str]) -> Result<Vec<SockFilter>, SeccompError> {
             asm.jeq(*request, Label::Deny, Label::Next);
         }
         asm.goto(Label::Allow);
+    }
+    if socket_nr.is_some() {
+        asm.mark(Label::SocketCheck).load(OFF_ARG0_LO);
+        for (_name, family) in SOCKET_FAMILIES {
+            asm.jeq(*family, Label::Allow, Label::Next);
+        }
+        asm.jeq(AF_NETLINK, Label::NetlinkCheck, Label::NoFamily)
+            .mark(Label::NetlinkCheck)
+            .load(OFF_ARG2_LO)
+            .jeq(NETLINK_ROUTE, Label::Allow, Label::NoFamily)
+            .mark(Label::NoFamily)
+            .ret(RET_ERRNO | libc::EAFNOSUPPORT as u32);
     }
 
     asm.mark(Label::Chain);
@@ -1336,10 +1381,10 @@ mod tests {
         /// silently denies `fork` or silently permits `unshare`. Running the
         /// program is the only assertion that actually tests the policy.
         fn evaluate(prog: &[SockFilter], arch: u32, nr: u32, arg0: u64) -> Verdict {
-            evaluate_args(prog, arch, nr, arg0, 0)
+            evaluate_args(prog, arch, nr, [arg0, 0, 0])
         }
 
-        fn evaluate_args(prog: &[SockFilter], arch: u32, nr: u32, arg0: u64, arg1: u64) -> Verdict {
+        fn evaluate_args(prog: &[SockFilter], arch: u32, nr: u32, args: [u64; 3]) -> Verdict {
             let mut acc: u32 = 0;
             let mut pc = 0usize;
             let mut steps = 0;
@@ -1356,8 +1401,9 @@ mod tests {
                         acc = match insn.k {
                             OFF_NR => nr,
                             OFF_ARCH => arch,
-                            OFF_ARG0_LO => arg0 as u32,
-                            OFF_ARG1_LO => arg1 as u32,
+                            OFF_ARG0_LO => args[0] as u32,
+                            OFF_ARG1_LO => args[1] as u32,
+                            OFF_ARG2_LO => args[2] as u32,
                             other => panic!("unexpected load offset {other}"),
                         };
                         pc += 1;
@@ -1638,7 +1684,7 @@ mod tests {
                 };
                 for (name, request) in DENIED_IOCTLS {
                     assert_eq!(
-                        evaluate_args(&prog, syscalls::AUDIT_ARCH, ioctl, 1, *request as u64),
+                        evaluate_args(&prog, syscalls::AUDIT_ARCH, ioctl, [1, *request as u64, 0]),
                         Verdict::Deny(libc::EPERM as u32),
                         "{profile} permits ioctl({name})"
                     );
@@ -1659,11 +1705,48 @@ mod tests {
                 0,
             ] {
                 assert_eq!(
-                    evaluate_args(&prog, syscalls::AUDIT_ARCH, ioctl, 1, request),
+                    evaluate_args(&prog, syscalls::AUDIT_ARCH, ioctl, [1, request, 0]),
                     Verdict::Allow,
                     "ioctl request {request:#x} should be allowed"
                 );
             }
+        }
+
+        /// The kinds of socket that reach the network a sandbox was given, and
+        /// none that reach past it.
+        #[test]
+        fn only_the_socket_families_a_function_needs_can_be_made() {
+            let socket = syscalls::number("socket").unwrap();
+            let no_family = Verdict::Deny(libc::EAFNOSUPPORT as u32);
+            for profile in [SeccompProfile::Permissive, SeccompProfile::Default] {
+                let prog = program(profile).unwrap();
+                let family = |f| evaluate(&prog, syscalls::AUDIT_ARCH, socket, f);
+                for (name, number) in SOCKET_FAMILIES {
+                    assert_eq!(family(*number as u64), Verdict::Allow, "{profile}: {name}");
+                }
+                assert_eq!(family(16), Verdict::Allow, "{profile}: NETLINK_ROUTE");
+                assert_eq!(
+                    evaluate_args(&prog, syscalls::AUDIT_ARCH, socket, [16, 3, 4]),
+                    no_family,
+                    "{profile}: netlink's other protocols"
+                );
+                for (name, number) in [
+                    ("AF_PACKET", 17),
+                    ("AF_RDS", 21),
+                    ("AF_TIPC", 30),
+                    ("AF_ALG", 38),
+                    ("AF_VSOCK", 40),
+                    ("AF_XDP", 44),
+                    ("one nobody has made yet", 200),
+                ] {
+                    assert_eq!(family(number), no_family, "{profile}: {name}");
+                }
+            }
+            assert_eq!(
+                verdict(SeccompProfile::Strict, "socket", 2),
+                Verdict::Deny(libc::EPERM as u32),
+                "strict makes no socket at all"
+            );
         }
 
         /// The tightening that goes in the agent's child, run rather
@@ -1847,7 +1930,7 @@ mod tests {
             let everything: Vec<&str> = syscalls::TABLE
                 .iter()
                 .map(|(name, _)| *name)
-                .filter(|n| !["clone3", "ioctl"].contains(n))
+                .filter(|n| !["clone3", "ioctl", "socket"].contains(n))
                 .collect();
             // Three times over: the table has about 220 names on aarch64, and
             // a repeat costs one comparison like any new name would.
