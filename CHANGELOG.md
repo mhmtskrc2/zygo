@@ -7,6 +7,12 @@ break things and will say so here.
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-26
+
+Security fixes for hosts that run code they did not write. The API and the
+file formats are those of 0.2.0; what changes is that a background process no
+longer outlives its request, and that the limits below are enforced.
+
 ### Security
 
 - What a handler leaves running ends with its request. A handler could start a
@@ -755,7 +761,8 @@ The first public version.
 - A warm-exec request is created inside its cgroup (`CLONE_INTO_CGROUP`,
   Linux 5.7+) rather than moved there, so it never waits on that lock.
 
-[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/mhmtskrc2/zygo/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mhmtskrc2/zygo/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/mhmtskrc2/zygo/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/mhmtskrc2/zygo/compare/v0.1.8...v0.1.9
