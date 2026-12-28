@@ -303,9 +303,14 @@ jobs:
           fi
 
   # The three SDKs: `zygo-sdk` on PyPI and on npm, `zygo_sdk` on Hex. All are
-  # built and tested on every run; they are uploaded only on a real tag, and
-  # only where the repository has been set up for it — otherwise the job says
-  # so, as the crates job does.
+  # built and tested here on every run, and uploaded by the three jobs after
+  # this one, only on a real tag and only where the repository has been set up
+  # for it — otherwise the job says so, as the crates job does.
+  #
+  # One job per registry, so that a registry that refuses an upload holds back
+  # no other: v0.2.1's npm token had expired, and Hex, a later step of the
+  # same job, was never tried. "Re-run failed jobs" then repeats only the
+  # upload that failed. The tests run without any registry's credentials.
   #
   # PyPI by trusted publishing: no token at all, PyPI trusts this workflow
   # on this repository. Turned on by the repository variable
@@ -318,15 +323,7 @@ jobs:
     needs: what
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: read
-      # Trusted publishing and npm provenance both prove who built the
-      # package with this workflow's OIDC token.
-      id-token: write
     env:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-      HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
-      PYPI_TRUSTED_PUBLISHING: ${{ vars.PYPI_TRUSTED_PUBLISHING }}
       VERSION: ${{ needs.what.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,7 +333,6 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: "22"
-          registry-url: https://registry.npmjs.org
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
         with:
           elixir-version: "1.18"
@@ -384,45 +380,105 @@ jobs:
           # fails where a real release would.
           mix docs
 
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sdk-python
+          path: dist/python/*
+          if-no-files-found: error
+
+      - name: Say why nothing was published
+        if: needs.what.outputs.publish != 'true'
+        run: 'echo "a rehearsal: built and tested, not published"'
+
+  sdk-pypi:
+    needs: [what, sdks]
+    if: needs.what.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # Trusted publishing proves who built the package with this workflow's
+      # OIDC token.
+      id-token: write
+    env:
+      PYPI_TRUSTED_PUBLISHING: ${{ vars.PYPI_TRUSTED_PUBLISHING }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: sdk-python
+          path: dist/python
+
       - name: Publish to PyPI
-        if: needs.what.outputs.publish == 'true' && env.PYPI_TRUSTED_PUBLISHING == 'true'
+        if: env.PYPI_TRUSTED_PUBLISHING == 'true'
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           packages-dir: dist/python
-          # So that this job can be re-run after the npm step fails: PyPI
-          # refuses a file it already has, and without this the re-run would
-          # stop here and never reach npm. A version that is already up is
-          # left alone, not replaced.
+          # A re-run after half an upload: PyPI refuses a file it already
+          # has. One that is already up is left alone, not replaced.
           skip-existing: true
 
+      - name: Say what was not published
+        if: env.PYPI_TRUSTED_PUBLISHING != 'true'
+        run: 'echo "::warning::PYPI_TRUSTED_PUBLISHING is not true, so nothing went to PyPI"'
+
+  sdk-npm:
+    needs: [what, sdks]
+    if: needs.what.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # npm provenance proves who built the package with this workflow's OIDC
+      # token.
+      id-token: write
+    env:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      # An expired token is answered with a 404 on the upload, as if the
+      # package did not exist.
       - name: Publish to npm
-        if: needs.what.outputs.publish == 'true' && env.NPM_TOKEN != ''
+        if: env.NPM_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish ./sdk/node --provenance --access public
 
-      # Last, because Hex refuses a version it already has and has no
-      # `skip-existing`. Every step before this one tolerates a re-run, so a
-      # re-run of the job reaches this step again only if it has not yet
-      # succeeded.
+      - name: Say what was not published
+        if: env.NPM_TOKEN == ''
+        run: 'echo "::warning::NPM_TOKEN is not set, so nothing went to npm"'
+
+  sdk-hex:
+    needs: [what, sdks]
+    if: needs.what.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.18"
+          otp-version: "27"
+
+      # `deps.get` for every environment: `hex.publish` builds the docs with
+      # ex_doc, a :dev dependency.
       - name: Publish to Hex
-        if: needs.what.outputs.publish == 'true' && env.HEX_API_KEY != ''
+        if: env.HEX_API_KEY != ''
         working-directory: sdk/elixir
-        run: mix hex.publish --yes
+        run: |
+          mix local.hex --force
+          mix deps.get
+          mix hex.publish --yes
 
       - name: Say what was not published
-        if: needs.what.outputs.publish != 'true' || env.PYPI_TRUSTED_PUBLISHING != 'true' || env.NPM_TOKEN == '' || env.HEX_API_KEY == ''
-        run: |
-          if [ "${{ needs.what.outputs.publish }}" != true ]; then
-            echo "a rehearsal: built and tested, not published"
-            exit 0
-          fi
-          [ "$PYPI_TRUSTED_PUBLISHING" = true ] || \
-            echo "::warning::PYPI_TRUSTED_PUBLISHING is not true, so nothing went to PyPI"
-          [ -n "$NPM_TOKEN" ] || \
-            echo "::warning::NPM_TOKEN is not set, so nothing went to npm"
-          [ -n "$HEX_API_KEY" ] || \
-            echo "::warning::HEX_API_KEY is not set, so nothing went to Hex"
+        if: env.HEX_API_KEY == ''
+        run: 'echo "::warning::HEX_API_KEY is not set, so nothing went to Hex"'
 
   # The release itself. Last, so a build that fails leaves no half-release.
   # The container image, one per architecture, then one manifest list over
@@ -603,7 +659,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          find artifacts -type f \( -name '*.tar.gz' -o -name 'zygo.rb' \) \
+          # `zygo-*`: the Python SDK's `zygo_sdk-*.tar.gz` is an artifact of
+          # this run too, and belongs on PyPI only.
+          find artifacts -type f \( -name 'zygo-*.tar.gz' -o -name 'zygo.rb' \) \
             -exec cp {} release/ \;
           (cd release && sha256sum *.tar.gz *.cdx.json > SHA256SUMS)
           ls -l release
