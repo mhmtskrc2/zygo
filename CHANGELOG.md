@@ -7,6 +7,16 @@ break things and will say so here.
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-28
+
+Zygo itself is that of 0.2.1. This version brings the Elixir client on Hex up
+to date, which 0.2.1 did not reach.
+
+### Fixed
+
+- A package registry that refuses an upload no longer holds back the others:
+  PyPI, npm and Hex are published independently of each other.
+
 ## [0.2.1] — 2026-12-26
 
 Security fixes for hosts that run code they did not write. The API and the
@@ -761,7 +771,8 @@ The first public version.
 - A warm-exec request is created inside its cgroup (`CLONE_INTO_CGROUP`,
   Linux 5.7+) rather than moved there, so it never waits on that lock.
 
-[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/mhmtskrc2/zygo/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/mhmtskrc2/zygo/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/mhmtskrc2/zygo/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mhmtskrc2/zygo/compare/v0.1.10...v0.2.0
 [0.1.10]: https://github.com/mhmtskrc2/zygo/compare/v0.1.9...v0.1.10
